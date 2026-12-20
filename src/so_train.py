@@ -142,6 +142,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--alpha", type=float, default=30, help="smoothing for player history rates")
     ap.add_argument("--hist", nargs="*", default=None, help="history keys to use (default: all)")
+    ap.add_argument("--hist-add", nargs="*", default=[], help="opt-in history keys added to the default set "
+                    "(team, team_btype, bat_after); also used for --resid-hist")
     ap.add_argument("--drop", nargs="*", default=[], help="feature columns to drop")
     ap.add_argument("--valid-season", type=int, default=2025)
     ap.add_argument("--no-final", action="store_true", help="skip the refit on all seasons / test prediction")
@@ -150,6 +152,16 @@ def main():
     ap.add_argument("--params", default="{}", help='JSON overrides, e.g. \'{"num_leaves": 127}\'')
     ap.add_argument("--out", default="out")
     a = ap.parse_args()
+    from so_features import OPTIONAL_KEYS
+    RESID_DEFAULT = ["bat", "bowl", "ns", "bat_btype", "bowl_hand", "bowl_plan", "bowl_after", "bat_bowl"]
+    rkeys = None
+    if a.hist_add:
+        bad = set(a.hist_add) - OPTIONAL_KEYS
+        assert not bad, f"unknown --hist-add keys {bad}"
+        base = a.hist or ["bat", "bowl", "ns", "bat_btype", "bowl_hand", "bowl_plan", "bat_bowl", "venue",
+                          "bowl_after"]
+        a.hist = base + list(a.hist_add)
+        rkeys = RESID_DEFAULT + list(a.hist_add)
     extra = json.loads(a.params)
     t0 = time.time()
     name = a.name or f"so_{a.model}_" + time.strftime("%m%d_%H%M%S")
@@ -170,7 +182,7 @@ def main():
     yf, yv = y[~va], y[va]
     if a.resid_hist:
         bf, bv = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
-        rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]))
+        rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]), keys=rkeys)
         log(f"residual history: {rf.shape[1]} features")
     Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist)
     if a.resid_hist:
@@ -213,7 +225,7 @@ def main():
     if not a.no_final:
         if a.resid_hist:
             ba, bt = unify_categories([to_model_frame(Xall.copy()), to_model_frame(Xte.copy())])
-            ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]))
+            ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]), keys=rkeys)
         Xa, (Xt,) = add_history(Xall.copy(), train, y, [Xte.copy()], [test], season_folds(train["season"]),
                                 a.alpha, a.hist)
         if a.resid_hist:

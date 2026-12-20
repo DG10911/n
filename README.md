@@ -1,51 +1,104 @@
-# ML Super Over: release-day battle plan
+# ML Super Over
 
-Predict each death-over delivery (overs 16–20): dot / single / double / four / six / wicket / extra.
-Scored on **macro-F1**. Round: **21 Dec, 10:00 AM → 10:00 PM IST**.
+Predict each T20 death-over delivery (overs 16–20): dot / single / double / four / six / wicket / extra.
+Scored on **macro-F1**. Round: **Mon 21 Dec, 10:00 AM → 10:00 PM IST**. Results Tue 22 Dec, 6 PM.
 
-**The rules that shape everything** (from the event page and Hack4Hack's four past ML events; details in
-`.context/research/hack4hack.md`):
-- **5 uploads in total.** The daily limit resets at midnight, after the round closes.
-- **Your final rank = private score of your single best *public* upload.** You don't pick a final file.
-- Scores appear at the next 15-minute refresh, so **make the last upload by 21:30**.
-- Past events: 30% public / 70% private test split. Labels must be **exact lowercase**. Files must be ≤ 15 MB
-  `.csv`. Rejected files don't cost an upload.
-- **Every past Hack4Hack dataset had a deliberate train→test shift.** For example, test speeds were scaled ×0.82,
-  and fixing that was a past team's biggest gain. Train labels were **noisy (2–13%)**, test labels clean.
-  The **starter notebook and problem statement named the trap every time**, so read them first.
-- Outside data (real IPL ball-by-ball etc.) is banned. Code link due in the Submission tab before 22:00.
+## The real data (released 20 Dec) and what it means
 
-## Setup (already done on this laptop)
+- `train.csv`: 256,529 balls from seasons 2022–2025 (~64k per season), 4 leagues, 40 teams, 36 venues.
+  `test.csv`: 30,000 balls from season 2026, **one random ball per match, shuffled, no match_id**.
+  Side tables: `players.csv`, `venues.csv`, `teams.csv`.
+- Each row already carries the in-match state: score, wickets, target, batter/bowler figures so far,
+  `this_over` (the over so far, e.g. `1 . W`), `prev_ball`, field plan, dew, pitch. Rows can't be linked to each
+  other, so there is **no sequence/lookahead trick**. Everything comes from the row itself plus player history.
+- **New season, unseen players:** 10.5% of test batters and 11.5% of test bowlers never appear in train.
+  Validating on 2025 with 2022–24 as history gives a similar share (13–14%), so **validation = train on 2022–24,
+  score on 2025**, and the final model refits on all four seasons.
+- Label mix: dot 31%, single 28%, six 12%, four 11%, wicket 8%, double 6%, extra 4.5%. Stable across seasons.
+- Strong "read the game" signals in this data: after a wicket another wicket is 26% likely (8% base); after a six,
+  another six 34%; after a wide, an extra 23%; dew doubles extras; 5 fielders out → sixes 16% (6% with 4 out);
+  flat pitch → more sixes; green pitch → more wickets. Batting team has a stable style effect (batters never
+  change team).
+
+## Real-data pipeline (`src/so_*.py`)
 
 ```bash
-uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+# one model: validate on 2025, then refit on all seasons and write out/NAME/submission.csv
+.venv/bin/python src/so_train.py --name lgb_r15 --resid-hist --params '{"num_leaves":15}'   # ~16 min
+.venv/bin/python src/so_train.py --name cat_r --model cat --resid-hist                         # CatBoost
+#   --no-final        validation only (~6 min), for experiments
+#   --seeds 3         average 3 seeds in the final model
+#   --hist-add team team_btype bat_after   opt-in extra history keys
+#   --drop COL ...    drop features;  --params JSON  LightGBM/CatBoost overrides (no spaces in the JSON)
+# blend runs: weights fit on 2025 log loss, decision rule re-tuned
+.venv/bin/python src/so_blend.py out/lgb_r15 out/cat_r --name blend1
+# always before uploading
+.venv/bin/python src/check_submission.py out/blend1/submission.csv --data data/real
+# after the score appears
+.venv/bin/python src/check_submission.py out/blend1/submission.csv --data data/real --log 0.xxxx
+# several validation-only experiments in a row:  scripts/so_queue.sh 'name|args' 'name2|args' ...
 ```
+
+How it works:
+- **Features** (`so_features.py`): game state (runs needed, required/current rate, balls and wickets left,
+  resources), the over so far parsed from `this_over` (dots, boundaries, wides, last two balls, streaks),
+  batter/non-striker/bowler figures in this innings, venue (boundary size, altitude, dew-prone), player profiles
+  (role, age, experience, hand, bowling style, career rates) and matchups (hand vs style, field plan vs
+  bowler type).
+- **Player history:** per batter, bowler, non-striker, batter×bowler type, bowler×hand, bowler×field plan,
+  batter×bowler, venue and bowler×previous ball, the smoothed outcome mix from *other seasons* (so a player's own
+  season never leaks, and some players look new, exactly like 2026).
+- **Residual player effects** (`--resid-hist`): a situation-only model first predicts each ball from the game
+  state alone; a player's effect is then how far their real outcomes ran above or below that expectation.
+  This separates "who" from "when" and was the biggest single gain (log loss 1.2967 → 1.2915).
+- **Decision rule for macro-F1:** probabilities × per-class weights tuned on 2025 (bootstrap-averaged), with
+  2025 rows reweighted to match the test mix of innings, over and wickets. This lifts F1 from about 0.385 to 0.43
+  by making the model call doubles, extras and wickets.
+
+## Results on 2025 validation
+
+| Run | Log loss | Macro-F1 (tuned) |
+|---|---|---|
+| Baseline LightGBM, 63 leaves | 1.2988 | 0.4251 |
+| 31 leaves | 1.2967 | 0.4286 |
+| 15 leaves | 1.2949 | 0.4275 |
+| + residual player effects, 31 leaves | 1.2923 | 0.4298 |
+| **+ residual player effects, 15 leaves (`lgb_r15`)** | **1.2915** | **0.4299** |
+
+Within noise (±0.003 F1), so not used: dropping single history keys, smoothing 10 or 100, 127 leaves,
+`min_child_samples` 50, `feature_fraction` 0.8, `lambda_l2` 1. Log loss is the steadier yardstick; F1 on one
+season moves by ±0.003 from noise alone.
 
 ## The day, hour by hour
 
+The PDF says 5 uploads a day, the organizer email says 10. Plan for 5. The leaderboard refreshes every
+15 minutes; your final rank is the private score (≈70% of test) of your best public upload.
+
 | Time (IST) | Do | Upload |
 |---|---|---|
-| 10:00 | Download the zip into `data/real/`. **Read the problem statement and the starter notebook's "ideas / what makes it hard" section first.** | |
-| 10:05 | `.venv/bin/python src/eda.py --data data/real \| tee out/eda.txt` (5 min). Read it with the guide below. | |
-| 10:15 | If the EDA says the next row reveals the label, **email the organizers the question below now**. | |
-| 10:20 | `.venv/bin/python src/train.py --data data/real --name lgb1 [--rescale ...]` (~3 min) | |
-| 10:30 | `src/check_submission.py out/lgb1/submission.csv --data data/real` | **#1** lgb1 (format and score sanity check) |
-| 10:45 | Note the public score: `src/check_submission.py ... --log 0.xxxx` | |
-| 10:45–12:30 | Feature work, one change at a time, LightGBM only. `out/experiments.csv` shows what helped. | |
-| 11:00 | Second terminal: `src/tune.py --data data/real --model lgb --minutes 40` | |
-| 12:30 | `./run_all.sh data/real r1 [--rescale ...]` (LightGBM + CatBoost + blend + check; ~10 min at 120k rows, ~18 min at 250k) | **#2** `out/r1_blend` |
-| 13:00–17:00 | More features. Tune cat/xgb. Optionally add `--model lr` to a blend; the blend sets its weight to 0 if it doesn't help. | |
-| 17:00 | `./run_all.sh data/real r2 ...` with the best settings | **#3** only if OOF beats #2 by > 0.003 |
-| 18:30 | `./run_all.sh data/real final --seeds 3 ...` (~30 min at 120k rows, ~55 min at 250k) | **#4** |
-| 21:00 | Spare: a fix, or a clearly better blend only | #5 by **21:30** |
-| **21:30** | Commit, push to GitHub, submit the link in the Submission tab. | |
+| 10:00 | `check_submission.py` on the best file ready from tonight | **#1** best single model or blend |
+| 10:20 | Log the public score (`--log`). Compare with its 2025 tuned F1 (results table above) | |
+| 10:30–16:00 | Experiments with `--no-final` (~6 min each), one change at a time. Keep what lowers log loss | |
+| 16:00 | Full runs of the best LightGBM and CatBoost settings, then `so_blend.py` | **#2** if 2025 F1 beats #1 by > 0.003 |
+| 18:30 | Final: best settings with `--seeds 3` (~45 min), blend | **#3** |
+| 21:00 | Spare: a fix, or a clearly better blend only | #4–5 by **21:30** |
+| **21:30** | Commit, push to GitHub, submit the link in the Submission tab | |
 
-**Upload discipline** (research: `.context/research/macro_f1_techniques.md`):
-- The public split's noise is about **±0.003–0.004 (1 SD)**. Ignore public differences under ~0.007.
-  Pick by OOF.
+Upload discipline:
+- Public-score noise on ~9,000 rows is about ±0.005. Ignore public differences under ~0.01 and choose by 2025
+  validation.
 - Only upload files you'd accept as final: a lucky public score gets locked in as your final.
-- Run `check_submission.py` before every upload and `--log` the score after. It keeps the time, file, score,
-  git commit and SHA-256 that prize verification needs.
+- `check_submission.py` before every upload, `--log` the score after: it records the file hash and git commit
+  that prize verification needs.
+
+
+---
+
+# Appendix: the generic pipeline built before the data was released
+
+Everything below describes `src/train.py`, `src/eda.py`, `src/blend.py`, `src/tune.py` and `run_all.sh`, built and
+tested on simulated data before release. The real data turned out to be season-based with no lookahead, so the
+real-data scripts above (`src/so_*.py`) are what to use.
 
 ## Reading upload #1: public score vs your OOF score
 

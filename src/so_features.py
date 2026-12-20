@@ -111,7 +111,14 @@ def history_keys(df, X):
         "bat_bowl": df["batter_id"].astype(str) + "|" + df["bowler_id"].astype(str),
         "venue": df["venue_id"].astype(str),
         "bowl_after": df["bowler_id"].astype(str) + "|" + df["prev_ball"].astype(str),
+        # opt-in (not in the default set): --hist-add team team_btype bat_after
+        "team": df["batting_team"].astype(str),
+        "team_btype": df["batting_team"].astype(str) + "|" + X["bowl_type"].astype(str),
+        "bat_after": df["batter_id"].astype(str) + "|" + df["prev_ball"].astype(str),
     }
+
+
+OPTIONAL_KEYS = {"team", "team_btype", "bat_after"}
 
 
 def _rates(keys_fit, Y_fit, keys_apply, prior, alpha):
@@ -134,7 +141,7 @@ def add_history(X_fit, df_fit, y_fit, X_apply_list, df_apply_list, folds_fit, al
     prior = Y.mean(0)
     kf = history_keys(df_fit, X_fit)
     ka = [history_keys(d, x) for d, x in zip(df_apply_list, X_apply_list)]
-    names = keep or list(kf)
+    names = keep or [k for k in kf if k not in OPTIONAL_KEYS]
     out_fit = {}
     out_apply = [dict() for _ in X_apply_list]
     for name in names:
