@@ -21,6 +21,7 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
     bat_skill = dict(zip(batters, rng.normal(0, 0.5, len(batters))))
     bowl_skill = dict(zip(bowlers, rng.normal(0, 0.5, len(bowlers))))
     bowl_wild = dict(zip(bowlers, rng.normal(0, 0.6, len(bowlers))))   # extras tendency
+    bowl_speed = dict(zip(bowlers, rng.normal(135, 8, len(bowlers))))  # km/h
     matchup = {}                                                        # batter-vs-bowler edge
 
     rows = []
@@ -42,6 +43,7 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
                     need = target - score if innings == 2 else np.nan
                     rrr = need / balls_left * 6 if innings == 2 else np.nan
                     field = rng.choice(["attacking", "balanced", "defensive"])
+                    speed = bowl_speed[bowler] + rng.normal(0, 4)
                     logit = np.log(BASE).copy()
                     key = (striker, bowler)
                     if key not in matchup:
@@ -57,13 +59,15 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
                     logit[0] -= 0.5 * aggr
                     logit[1] += 0.4 if field == "defensive" else 0
                     logit[6] += bowl_wild[bowler]
+                    logit[5] += 0.03 * (speed - 135)
+                    logit[3] += 0.02 * (speed - 135)
                     logit[5] -= 0.6 * settled
                     p = np.exp(logit) / np.exp(logit).sum()
                     y = rng.choice(len(CLASSES), p=p)
                     rows.append(dict(
                         match_id=m, innings=innings, over=over, ball=ball,
                         batter=striker, bowler=bowler, venue=venue, pitch_type=pitch,
-                        field_setting=field, score=score, wickets=wkts,
+                        field_setting=field, ball_speed=round(speed, 1), score=score, wickets=wkts,
                         target=target if innings == 2 else np.nan,
                         outcome=CLASSES[y],
                     ))
@@ -82,6 +86,8 @@ def main():
     ap.add_argument("--out", default="data/fake")
     ap.add_argument("--matches", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--noise", type=float, default=0.0, help="fraction of TRAIN labels flipped at random")
+    ap.add_argument("--speed-scale", type=float, default=1.0, help="test ball_speed multiplied by this (artefact)")
     a = ap.parse_args()
 
     df = simulate(a.matches, a.seed)
@@ -91,7 +97,15 @@ def main():
     is_test = df["match_id"].isin(test_matches)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    train, test = df[~is_test], df[is_test]
+    train, test = df[~is_test].copy(), df[is_test].copy()
+    if a.noise > 0:
+        rng = np.random.default_rng(a.seed + 7)
+        flip = rng.random(len(train)) < a.noise
+        train.loc[flip, "outcome"] = rng.choice(CLASSES, flip.sum())
+        print(f"flipped {flip.mean():.1%} of train labels")
+    if a.speed_scale != 1.0:
+        test["ball_speed"] = (test["ball_speed"] * a.speed_scale).round(1)
+        print(f"test ball_speed scaled by {a.speed_scale}")
     train.to_csv(out / "train.csv", index=False)
     test.drop(columns="outcome").to_csv(out / "test.csv", index=False)
     test[["id", "outcome"]].rename(columns={"outcome": "label"}).to_csv(out / "_answers.csv", index=False)

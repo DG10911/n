@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import minimize
 from sklearn.metrics import f1_score, log_loss
 
-from train import log, prepare, tune_class_weights, write_submission
+from train import log, prepare, record_experiment, tune_class_weights, write_submission
 
 
 def main():
@@ -55,6 +55,7 @@ def main():
     np.save(od / "test_proba.npy", pt)
     json.dump(dict(args=args0, runs=[str(r) for r in runs], blend_weights=bw.tolist(), classes=classes,
                    weights=cw.tolist(), logloss=log_loss(y, oof), f1_tuned=f1), open(od / "run.json", "w"), indent=2)
+    record_experiment(a.out, a.name, "blend", f1, log_loss(y, oof), " + ".join(r.name for r in runs))
 
 
 if __name__ == "__main__":

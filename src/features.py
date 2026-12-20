@@ -26,13 +26,43 @@ def _norm(s: str) -> str:
     return s.lower().replace("_", "").replace(" ", "")
 
 
-def resolve(columns) -> dict:
+# fuzzy fallback: (must contain one of, must contain none of). Checked in this order.
+FUZZY = {
+    "runs_needed": (["need", "req", "towin"], ["rate", "rrr", "ball"]),
+    "balls_left": (["ballsleft", "ballsrem", "remainingball", "ballstogo"], []),
+    "target": (["target", "chase"], ["rate"]),
+    "match": (["match", "game", "fixture"], ["type", "format", "date"]),
+    "innings": (["inning"], []),
+    "wickets": (["wicket", "wkt"], ["hand", "left", "remain", "bowler", "taken", "type", "kind", "rate"]),
+    "score": (["score", "run", "total"], ["need", "req", "rate", "rrr", "crr", "left", "remain", "target", "conced",
+                                          "last", "bat", "bowl", "striker", "this", "prev", "over", "ball"]),
+    "over": (["over"], ["rate", "econ", "runs", "left", "remain", "bowl"]),
+    "ball": (["ball", "delivery"], ["left", "remain", "faced", "type", "speed", "length", "line", "bowl", "togo"]),
+    "batter": (["batter", "batsman", "striker", "batsmen"], ["hand", "style", "team", "pos", "order", "rate",
+                                                             "avg", "run", "sr", "non", "type"]),
+    "bowler": (["bowler"], ["type", "style", "arm", "team", "econ", "avg", "run", "rate", "kind"]),
+}
+
+
+def resolve(columns, verbose=True) -> dict:
     lookup = {_norm(c): c for c in columns}
     found = {}
     for canon, names in ALIASES.items():
         for n in names:
             if _norm(n) in lookup:
                 found[canon] = lookup[_norm(n)]
+                break
+    used = set(found.values())
+    for canon, (must, never) in FUZZY.items():
+        if canon in found:
+            continue
+        for col in columns:
+            n = _norm(col)
+            if col not in used and n != "id" and any(m in n for m in must) and not any(x in n for x in never):
+                found[canon] = col
+                used.add(col)
+                if verbose:
+                    print(f"   fuzzy-matched {canon!r} -> {col!r} (check this is right; else edit ALIASES)")
                 break
     return found
 
@@ -47,8 +77,16 @@ def _prior_sum(df, values, keys):
 def add_features(df: pd.DataFrame, cols: dict, lookahead: bool = False) -> pd.DataFrame:
     """Add derived features. `df` holds train and test stacked together."""
     df = df.copy()
-    c = cols
+    c = dict(cols)
     num = lambda k: pd.to_numeric(df[c[k]], errors="coerce")
+
+    # cricket notation "16.3" = over 16, ball 3, when there is no separate ball column
+    if "over" in c and "ball" not in c:
+        ov = num("over")
+        if ((ov % 1) > 0).any():
+            df["f_over_int"] = np.floor(ov)
+            df["f_ball_in_over"] = np.round((ov % 1) * 10)
+            c["over"], c["ball"] = "f_over_int", "f_ball_in_over"
 
     if "over" in c and "ball" in c:
         over = num("over")
@@ -78,8 +116,15 @@ def add_features(df: pd.DataFrame, cols: dict, lookahead: bool = False) -> pd.Da
     if "wickets" in c:
         w = num("wickets")
         df["f_wkts_in_hand"] = 10 - w
+        df["f_tail_in"] = (w >= 7).astype(int)          # tail-enders: far more dots, fewer sixes
         if bl is not None:
             df["f_balls_per_wkt_left"] = bl / (10 - w).clip(lower=1)
+            df["f_resources"] = bl * (10 - w)           # crude DL-style resources left
+    if bl is not None:
+        df["f_last_over"] = (bl <= 6).astype(int)      # wicket rate doubles in over 20
+        df["f_last_ball_inn"] = (bl <= 1).astype(int)  # ~19% wickets on the final ball (run-outs)
+    if "innings" in c and "target" in c and "score" in c:
+        df["f_init_rrr_ratio"] = df.get("f_rrr", np.nan) / (num("target") / 20)   # behind/ahead of schedule
 
     # context from earlier balls in the same innings (known before the ball is bowled)
     seq_keys = [c[k] for k in ("match", "innings") if k in c]
@@ -97,9 +142,25 @@ def add_features(df: pd.DataFrame, cols: dict, lookahead: bool = False) -> pd.Da
             df["f_prev_wkt"] = wk - g[c["wickets"]].shift(1).astype(float)
             df["f_wkts_last6"] = wk - g[c["wickets"]].shift(6).astype(float)
         df["f_ball_idx_in_innings"] = g.cumcount()
+        df["f_runs_last12"] = s - g[c["score"]].shift(12).astype(float)
+        if "over" in c and "ball" in c:
+            # same over+ball as the previous row = previous delivery was illegal (wide/no-ball):
+            # a free-hit / erratic-bowler signal, if the data repeats ball numbers after extras
+            same = (df[c["over"]].eq(g[c["over"]].shift(1)) & df[c["ball"]].eq(g[c["ball"]].shift(1)))
+            df["f_prev_illegal"] = same.astype(int)
         # runs off each earlier ball: row s's runs = score[s+1] - score[s], known once ball s+1 starts.
         # Only ever summed over rows strictly before the current one (shift(1)), so no leakage.
         own_runs = (g[c["score"]].shift(-1).astype(float) - s)
+        # outcomes of EARLIER balls, rebuilt from score/wicket deltas (prev_runs = runs off the previous ball)
+        prev = df["f_prev_runs"]
+        pw = df["f_prev_wkt"] if "f_prev_wkt" in df else pd.Series(0, index=df.index)
+        keys_now = [df[k] for k in seq_keys]
+        boundary = prev.isin([4, 6]).astype(float)
+        dot = ((prev == 0) & (pw.fillna(0) == 0)).astype(float)
+        blk = boundary.groupby(keys_now, sort=False).cumsum()            # boundary count so far
+        df["f_balls_since_boundary"] = df.groupby([*keys_now, blk], sort=False).cumcount()
+        nd = (1 - dot).groupby(keys_now, sort=False).cumsum()
+        df["f_dot_streak"] = df.groupby([*keys_now, nd], sort=False).cumcount()
         if "over" in c:
             ov = [*seq_keys, c["over"]]
             df["f_runs_this_over"] = s - df.groupby(ov, sort=False)[c["score"]].transform("first").astype(float)
