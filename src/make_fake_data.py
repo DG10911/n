@@ -1,0 +1,92 @@
+"""Generate a fake death-overs dataset so the pipeline can be tested before release.
+
+The real column names are unknown until 21 Dec; this only exists to dry-run train.py.
+Usage: python src/make_fake_data.py --out data/fake --matches 3000
+"""
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+CLASSES = ["dot", "single", "double", "four", "six", "wicket", "extra"]
+BASE = np.array([0.34, 0.30, 0.07, 0.11, 0.07, 0.06, 0.05])
+
+
+def simulate(n_matches: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    batters = [f"BAT_{i:03d}" for i in range(400)]
+    bowlers = [f"BOWL_{i:03d}" for i in range(250)]
+    venues = [f"VENUE_{i:02d}" for i in range(30)]
+    bat_skill = dict(zip(batters, rng.normal(0, 0.5, len(batters))))
+    bowl_skill = dict(zip(bowlers, rng.normal(0, 0.5, len(bowlers))))
+
+    rows = []
+    for m in range(n_matches):
+        venue = rng.choice(venues)
+        pitch = rng.choice(["flat", "green", "dry", "slow"])
+        for innings in (1, 2):
+            score = int(rng.normal(130, 18))
+            wkts = int(rng.integers(2, 7))
+            target = int(rng.normal(175, 20)) if innings == 2 else -1
+            striker = rng.choice(batters)
+            for over in range(16, 21):
+                bowler = rng.choice(bowlers)
+                for ball in range(1, 7):
+                    if wkts >= 10:
+                        break
+                    balls_left = (20 - over) * 6 + (6 - ball) + 1
+                    need = target - score if innings == 2 else np.nan
+                    rrr = need / balls_left * 6 if innings == 2 else np.nan
+                    field = rng.choice(["attacking", "balanced", "defensive"])
+                    logit = np.log(BASE).copy()
+                    aggr = bat_skill[striker] - bowl_skill[bowler] + (0.3 if pitch == "flat" else 0)
+                    if innings == 2 and np.isfinite(rrr):
+                        aggr += np.clip((rrr - 9) / 6, -1, 1.5)
+                    logit[[3, 4]] += aggr
+                    logit[5] += 0.4 * max(aggr, 0) - 0.4 * bat_skill[striker] + 0.05 * wkts
+                    logit[0] -= 0.5 * aggr
+                    logit[1] += 0.4 if field == "defensive" else 0
+                    p = np.exp(logit) / np.exp(logit).sum()
+                    y = rng.choice(len(CLASSES), p=p)
+                    rows.append(dict(
+                        match_id=m, innings=innings, over=over, ball=ball,
+                        batter=striker, bowler=bowler, venue=venue, pitch_type=pitch,
+                        field_setting=field, score=score, wickets=wkts,
+                        target=target if innings == 2 else np.nan,
+                        outcome=CLASSES[y],
+                    ))
+                    score += {0: 0, 1: 1, 2: 2, 3: 4, 4: 6, 5: 0, 6: 1}[y]
+                    if y == 5:
+                        wkts += 1
+                        striker = rng.choice(batters)
+                    elif y in (1, 6) and rng.random() < 0.5:
+                        striker = rng.choice(batters)
+    return pd.DataFrame(rows)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="data/fake")
+    ap.add_argument("--matches", type=int, default=3000)
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+
+    df = simulate(a.matches, a.seed)
+    df.insert(0, "id", np.arange(len(df)))
+    # split by match so test matches are unseen, like a real hold-out
+    test_matches = df["match_id"].drop_duplicates().sample(frac=0.3, random_state=a.seed)
+    is_test = df["match_id"].isin(test_matches)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    train, test = df[~is_test], df[is_test]
+    train.to_csv(out / "train.csv", index=False)
+    test.drop(columns="outcome").to_csv(out / "test.csv", index=False)
+    test[["id", "outcome"]].rename(columns={"outcome": "label"}).to_csv(out / "_answers.csv", index=False)
+    pd.DataFrame({"id": test["id"], "label": "dot"}).to_csv(out / "sample_submission.csv", index=False)
+    print(f"train {train.shape}, test {test.shape} -> {out}")
+    print(train["outcome"].value_counts(normalize=True).round(3).to_string())
+
+
+if __name__ == "__main__":
+    main()
