@@ -34,7 +34,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 | 10:45–12:30 | Feature work, one change at a time, LightGBM only. `out/experiments.csv` shows what helped. | |
 | 11:00 | Second terminal: `src/tune.py --data data/real --model lgb --minutes 40` | |
 | 12:30 | `./run_all.sh data/real r1 [--rescale ...]` (LightGBM + XGBoost + CatBoost + blend, ~15 min) | **#2** `out/r1_blend` |
-| 13:00–17:00 | More features. Tune cat/xgb. Try `--model lr` if the EDA's model-family test says "additive". | |
+| 13:00–17:00 | More features. Tune cat/xgb. Optionally add `--model lr` to a blend; the blend sets its weight to 0 if it doesn't help. | |
 | 17:00 | `./run_all.sh data/real r2 ...` with the best settings | **#3** only if OOF beats #2 by > 0.003 |
 | 18:30 | `./run_all.sh data/real final --seeds 3 ...` (~45 min) | **#4** |
 | 21:00 | Spare: a fix, or a clearly better blend only | #5 by **21:30** |
@@ -141,3 +141,6 @@ Hack4Hack-style simulator (`--noise 0.10 --speed-scale 0.85`: 10% flipped train 
 | + rescale + `--prune-noise 0.08` | 0.2603 | 0.2761 |
 | + rescale + `--adv-weight` | 0.2571 | 0.2779 |
 | `--adv-weight` without the rescale | 0.2394 | 0.2350 (now blocked by a guard) |
+| rescale, CatBoost | 0.2614 | 0.2821 |
+| **rescale, blend LightGBM + CatBoost** | **0.2625** | **0.2822** |
+| + logistic regression in the blend | 0.2625 | 0.2822 (LR got weight 0) |
