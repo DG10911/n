@@ -1,0 +1,168 @@
+"""ML Super Over: features built for the real dataset's columns.
+
+Test rows are single balls from different matches (no match_id), so everything here uses only the row
+itself plus the side tables and labelled history from train. Nothing looks at neighbouring rows.
+"""
+import numpy as np
+import pandas as pd
+
+CLASSES = ["dot", "double", "extra", "four", "single", "six", "wicket"]
+TOKENS = {".": "dot", "1": "one", "2": "two", "3": "three", "4": "four", "6": "six", "W": "wkt", "wd": "wd"}
+TOKEN_RUNS = {".": 0, "1": 1, "2": 2, "3": 3, "4": 4, "6": 6, "W": 0, "wd": 1}
+
+
+def load(data_dir):
+    d = lambda f: pd.read_csv(f"{data_dir}/{f}")
+    return d("train.csv"), d("test.csv"), d("players.csv"), d("venues.csv")
+
+
+def _parse_over(s: pd.Series) -> pd.DataFrame:
+    """'1 . 4 wd W' -> counts per token, runs so far, last tokens, streaks."""
+    toks = s.fillna("").str.split()
+    out = {f"ov_n_{v}": toks.map(lambda t, k=k: sum(x == k for x in t)) for k, v in TOKENS.items()}
+    out = pd.DataFrame(out, index=s.index)
+    out["ov_runs"] = toks.map(lambda t: sum(TOKEN_RUNS.get(x, 0) for x in t))
+    out["ov_len"] = toks.map(len)
+    out["ov_boundaries"] = out["ov_n_four"] + out["ov_n_six"]
+    out["ov_last2"] = toks.map(lambda t: " ".join(t[-2:]) if t else "start")
+    out["ov_wd_streak"] = toks.map(lambda t: next((i for i, x in enumerate(reversed(t)) if x != "wd"), len(t)))
+    out["ov_dot_streak"] = toks.map(lambda t: next((i for i, x in enumerate(reversed(t)) if x != "."), len(t)))
+    out["ov_since_boundary"] = toks.map(
+        lambda t: next((i for i, x in enumerate(reversed(t)) if x in ("4", "6")), 99))
+    return out
+
+
+def _pace_spin(style: pd.Series) -> pd.Series:
+    st = style.fillna("none").str.lower()
+    return np.where(st.str.contains("spin|break|orthodox"), "spin",
+                    np.where(st.eq("none"), "none", "pace"))
+
+
+def base_features(df, players, venues):
+    """Row-level features: match state, over so far, venue, player attributes and career stats."""
+    X = pd.DataFrame(index=df.index)
+    num = ["innings", "over", "ball", "delivery", "score", "wickets", "target", "balls_remaining",
+           "batter_runs", "batter_balls", "non_striker_runs", "non_striker_balls", "bowler_balls",
+           "bowler_runs", "bowler_wickets", "fielders_out", "dew", "temperature_c", "humidity"]
+    for c in num:
+        X[c] = pd.to_numeric(df[c], errors="coerce")
+    for c in ["league", "pitch", "field_plan", "prev_ball", "venue_id"]:
+        X[c] = df[c].astype(str)
+
+    bl = X["balls_remaining"].clip(lower=1)
+    bowled = (120 - X["balls_remaining"]).clip(lower=1)
+    X["runs_needed"] = X["target"] - X["score"]
+    X["rrr"] = X["runs_needed"] / bl * 6
+    X["crr"] = X["score"] / bowled * 6
+    X["rr_gap"] = X["rrr"] - X["crr"]
+    X["need_per_ball"] = X["runs_needed"] / bl
+    X["chase_easy"] = (X["runs_needed"] <= X["balls_remaining"] * 0.8).astype(float).where(X["innings"] == 2)
+    X["wkts_in_hand"] = 10 - X["wickets"]
+    X["resources"] = X["balls_remaining"] * X["wkts_in_hand"]
+    X["last_ball_inn"] = (X["balls_remaining"] <= 1).astype(int)
+    X["last_ball_over"] = (X["ball"] == 6).astype(int)
+    X["extras_this_over"] = X["delivery"] - X["ball"]
+    X["bat_sr_inn"] = X["batter_runs"] / X["batter_balls"].clip(lower=1) * 100
+    X["bat_new"] = (X["batter_balls"] < 4).astype(int)
+    X["ns_sr_inn"] = X["non_striker_runs"] / X["non_striker_balls"].clip(lower=1) * 100
+    X["bowl_econ_match"] = X["bowler_runs"] / X["bowler_balls"].clip(lower=1) * 6
+    X["bowl_balls_left"] = 24 - X["bowler_balls"]
+    X["bowl_last_over"] = (X["bowler_balls"] >= 18).astype(int)
+    X = X.join(_parse_over(df["this_over"]))
+    X["ov_last2"] = X["ov_last2"].astype(str)
+
+    v = venues.set_index("venue_id")[["boundary_m", "altitude_m", "dew_prone"]]
+    X = X.join(v, on="venue_id")
+
+    p = players.set_index("player_id")
+    season = pd.to_numeric(df["season"], errors="coerce")
+    for role, col in [("bat", "batter_id"), ("ns", "non_striker_id"), ("bowl", "bowler_id")]:
+        q = p.reindex(df[col].values)
+        q.index = df.index
+        X[f"{role}_role"] = q["role"].astype(str)
+        X[f"{role}_age"] = season - q["born"]
+        X[f"{role}_exp"] = season - q["debut_season"]
+        if role in ("bat", "ns"):
+            X[f"{role}_hand"] = q["bat_hand"].astype(str)
+            X[f"{role}_career_sr"] = q["career_strike_rate"]
+            X[f"{role}_career_avg"] = q["career_bat_avg"]
+        else:
+            X["bowl_style"] = q["bowl_style"].astype(str)
+            X["bowl_type"] = _pace_spin(q["bowl_style"])
+            X["bowl_career_econ"] = q["career_economy"]
+            X["bowl_career_sr"] = q["career_bowl_sr"]
+    X["hand_vs_style"] = X["bat_hand"] + "|" + X["bowl_style"]
+    X["field_vs_type"] = X["field_plan"] + "|" + X["bowl_type"]
+    X["bat_vs_bowl_skill"] = X["bat_career_sr"] / 100 * X["bowl_career_econ"]
+    return X
+
+
+# ----------------------------------------------------------------------------- player history (target encoding)
+
+def history_keys(df, X):
+    """Grouping keys whose per-class outcome rates are learned from labelled history."""
+    return {
+        "bat": df["batter_id"].astype(str),
+        "bowl": df["bowler_id"].astype(str),
+        "ns": df["non_striker_id"].astype(str),
+        "bat_btype": df["batter_id"].astype(str) + "|" + X["bowl_type"].astype(str),
+        "bowl_hand": df["bowler_id"].astype(str) + "|" + X["bat_hand"].astype(str),
+        "bowl_plan": df["bowler_id"].astype(str) + "|" + X["field_plan"].astype(str),
+        "bat_bowl": df["batter_id"].astype(str) + "|" + df["bowler_id"].astype(str),
+        "venue": df["venue_id"].astype(str),
+        "bowl_after": df["bowler_id"].astype(str) + "|" + df["prev_ball"].astype(str),
+    }
+
+
+def _rates(keys_fit, Y_fit, keys_apply, prior, alpha):
+    d = pd.DataFrame(Y_fit)
+    d["k"] = keys_fit.values
+    g = d.groupby("k")
+    sums, cnt = g.sum(), g.size()
+    rates = (sums.values + alpha * prior) / (cnt.values[:, None] + alpha)
+    tab = pd.DataFrame(rates, index=sums.index)
+    out = tab.reindex(keys_apply.values).values
+    n = cnt.reindex(keys_apply.values).fillna(0).values
+    return np.where(np.isnan(out), prior, out), n
+
+
+def add_history(X_fit, df_fit, y_fit, X_apply_list, df_apply_list, folds_fit, alpha=30, keep=None):
+    """Target-encode history keys. Rows in the fitting set are encoded from OTHER folds (folds = seasons, so
+    a player's own season never leaks and some players look 'new', like 2026). Apply sets use all fit rows."""
+    K = len(CLASSES)
+    Y = np.eye(K)[y_fit]
+    prior = Y.mean(0)
+    kf = history_keys(df_fit, X_fit)
+    ka = [history_keys(d, x) for d, x in zip(df_apply_list, X_apply_list)]
+    names = keep or list(kf)
+    out_fit = {}
+    out_apply = [dict() for _ in X_apply_list]
+    for name in names:
+        enc = np.zeros((len(X_fit), K))
+        cnt = np.zeros(len(X_fit))
+        for fit_idx, val_idx in folds_fit:
+            r, n = _rates(kf[name].iloc[fit_idx], Y[fit_idx], kf[name].iloc[val_idx], prior, alpha)
+            enc[val_idx], cnt[val_idx] = r, n
+        for k, c in enumerate(CLASSES):
+            out_fit[f"h_{name}_{c}"] = enc[:, k]
+        out_fit[f"h_{name}_n"] = np.log1p(cnt)
+        for j in range(len(X_apply_list)):
+            r, n = _rates(kf[name], Y, ka[j][name], prior, alpha)
+            for k, c in enumerate(CLASSES):
+                out_apply[j][f"h_{name}_{c}"] = r[:, k]
+            out_apply[j][f"h_{name}_n"] = np.log1p(n)
+    Xf = pd.concat([X_fit, pd.DataFrame(out_fit, index=X_fit.index)], axis=1)
+    Xa = [pd.concat([x, pd.DataFrame(o, index=x.index)], axis=1) for x, o in zip(X_apply_list, out_apply)]
+    # aggressiveness summaries that combine batter and bowler history
+    for Z in [Xf, *Xa]:
+        Z["h_boundary_mix"] = Z["h_bat_four"] + Z["h_bat_six"] + Z["h_bowl_four"] + Z["h_bowl_six"]
+        Z["h_wkt_mix"] = Z["h_bat_wicket"] + Z["h_bowl_wicket"]
+    return Xf, Xa
+
+
+def to_model_frame(X):
+    X = X.copy()
+    for c in X.columns:
+        if X[c].dtype == object or str(X[c].dtype) in ("str", "string"):
+            X[c] = X[c].astype("category")
+    return X
