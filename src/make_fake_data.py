@@ -20,6 +20,8 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
     venues = [f"VENUE_{i:02d}" for i in range(30)]
     bat_skill = dict(zip(batters, rng.normal(0, 0.5, len(batters))))
     bowl_skill = dict(zip(bowlers, rng.normal(0, 0.5, len(bowlers))))
+    bowl_wild = dict(zip(bowlers, rng.normal(0, 0.6, len(bowlers))))   # extras tendency
+    matchup = {}                                                        # batter-vs-bowler edge
 
     rows = []
     for m in range(n_matches):
@@ -30,6 +32,7 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
             wkts = int(rng.integers(2, 7))
             target = int(rng.normal(175, 20)) if innings == 2 else -1
             striker = rng.choice(batters)
+            faced = {}
             for over in range(16, 21):
                 bowler = rng.choice(bowlers)
                 for ball in range(1, 7):
@@ -40,13 +43,21 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
                     rrr = need / balls_left * 6 if innings == 2 else np.nan
                     field = rng.choice(["attacking", "balanced", "defensive"])
                     logit = np.log(BASE).copy()
-                    aggr = bat_skill[striker] - bowl_skill[bowler] + (0.3 if pitch == "flat" else 0)
+                    key = (striker, bowler)
+                    if key not in matchup:
+                        matchup[key] = rng.normal(0, 0.4)
+                    settled = min(faced.get(striker, 0), 12) / 12        # set batters hit harder
+                    aggr = (bat_skill[striker] - bowl_skill[bowler] + matchup[key]
+                            + 0.5 * settled - 0.3 + (0.3 if pitch == "flat" else 0)
+                            + (0.15 if ball == 6 else 0))
                     if innings == 2 and np.isfinite(rrr):
                         aggr += np.clip((rrr - 9) / 6, -1, 1.5)
                     logit[[3, 4]] += aggr
                     logit[5] += 0.4 * max(aggr, 0) - 0.4 * bat_skill[striker] + 0.05 * wkts
                     logit[0] -= 0.5 * aggr
                     logit[1] += 0.4 if field == "defensive" else 0
+                    logit[6] += bowl_wild[bowler]
+                    logit[5] -= 0.6 * settled
                     p = np.exp(logit) / np.exp(logit).sum()
                     y = rng.choice(len(CLASSES), p=p)
                     rows.append(dict(
@@ -56,6 +67,7 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
                         target=target if innings == 2 else np.nan,
                         outcome=CLASSES[y],
                     ))
+                    faced[striker] = faced.get(striker, 0) + 1
                     score += {0: 0, 1: 1, 2: 2, 3: 4, 4: 6, 5: 0, 6: 1}[y]
                     if y == 5:
                         wkts += 1

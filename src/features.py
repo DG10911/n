@@ -37,6 +37,13 @@ def resolve(columns) -> dict:
     return found
 
 
+def _prior_sum(df, values, keys):
+    """Sum of `values` over earlier rows of the same group (excludes the current row)."""
+    v = pd.Series(values, index=df.index)
+    prev = v.groupby([df[k] for k in keys], sort=False).shift(1).fillna(0)
+    return prev.groupby([df[k] for k in keys], sort=False).cumsum()
+
+
 def add_features(df: pd.DataFrame, cols: dict, lookahead: bool = False) -> pd.DataFrame:
     """Add derived features. `df` holds train and test stacked together."""
     df = df.copy()
@@ -90,6 +97,23 @@ def add_features(df: pd.DataFrame, cols: dict, lookahead: bool = False) -> pd.Da
             df["f_prev_wkt"] = wk - g[c["wickets"]].shift(1).astype(float)
             df["f_wkts_last6"] = wk - g[c["wickets"]].shift(6).astype(float)
         df["f_ball_idx_in_innings"] = g.cumcount()
+        # runs off each earlier ball: row s's runs = score[s+1] - score[s], known once ball s+1 starts.
+        # Only ever summed over rows strictly before the current one (shift(1)), so no leakage.
+        own_runs = (g[c["score"]].shift(-1).astype(float) - s)
+        if "over" in c:
+            ov = [*seq_keys, c["over"]]
+            df["f_runs_this_over"] = s - df.groupby(ov, sort=False)[c["score"]].transform("first").astype(float)
+            df["f_ball_in_over_idx"] = df.groupby(ov, sort=False).cumcount()
+        if "batter" in c:
+            bk = [*seq_keys, c["batter"]]
+            df["f_bat_balls_faced"] = df.groupby(bk, sort=False).cumcount()
+            df["f_bat_runs_so_far"] = _prior_sum(df, own_runs, bk)
+            df["f_bat_sr_so_far"] = df["f_bat_runs_so_far"] / df["f_bat_balls_faced"].clip(lower=1) * 100
+        if "bowler" in c:
+            wk_k = [*seq_keys, c["bowler"]]
+            df["f_bowl_balls_in_inn"] = df.groupby(wk_k, sort=False).cumcount()
+            df["f_bowl_runs_conceded"] = _prior_sum(df, own_runs, wk_k)
+            df["f_bowl_econ_so_far"] = df["f_bowl_runs_conceded"] / df["f_bowl_balls_in_inn"].clip(lower=1) * 6
         if lookahead:
             # The NEXT row's score/wickets give away this ball's result. Only use this if
             # the rules allow it and the test file holds consecutive balls; see README.
@@ -97,6 +121,10 @@ def add_features(df: pd.DataFrame, cols: dict, lookahead: bool = False) -> pd.Da
             if "wickets" in c:
                 df["f_next_wkt"] = g[c["wickets"]].shift(-1).astype(float) - wk
         df = df.sort_values("_row").drop(columns="_row")
+
+    if "batter" in c and "bowler" in c:
+        # matchup id; becomes a high-cardinality column that train.py target-encodes
+        df["pair_bat_bowl"] = df[c["batter"]].astype(str) + "|" + df[c["bowler"]].astype(str)
     return df
 
 
