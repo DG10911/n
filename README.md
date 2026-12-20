@@ -63,11 +63,29 @@ How it works:
 | 31 leaves | 1.2967 | 0.4286 |
 | 15 leaves | 1.2949 | 0.4275 |
 | + residual player effects, 31 leaves | 1.2923 | 0.4298 |
-| **+ residual player effects, 15 leaves (`lgb_r15`)** | **1.2915** | **0.4299** |
+| + residual player effects, 15 leaves (`lgb_r15`) | 1.2915 | 0.4299 |
+| CatBoost + residual player effects (`cat_r`) | 1.2925 | 0.4275 |
+| + team history (`--hist-add team team_btype`) | 1.2905 | 0.4297 |
+| batter × previous ball history (`--hist-add bat_after`) | 1.2918 | 0.4300 |
+| **Blend: lgb_r15 0.38 + lgb_r31 0.17 + cat_r 0.45 (`blend1`)** | **1.2887** | **0.4310** |
 
 Within noise (±0.003 F1), so not used: dropping single history keys, smoothing 10 or 100, 127 leaves,
 `min_child_samples` 50, `feature_fraction` 0.8, `lambda_l2` 1. Log loss is the steadier yardstick; F1 on one
 season moves by ±0.003 from noise alone.
+
+## Reproducing the uploads
+
+Each run writes `out/NAME/run.json` with its exact settings and git commit. Data goes in `data/real/`
+(unzipped organizer files). Runs are deterministic for a given commit and seed.
+
+```bash
+# blend1  (2025 validation: log loss 1.2887, macro-F1 0.4310)
+.venv/bin/python src/so_train.py --name lgb_r15 --resid-hist --params '{"num_leaves":15}'
+.venv/bin/python src/so_train.py --name lgb_r31 --resid-hist --params '{"num_leaves":31}'
+.venv/bin/python src/so_train.py --name cat_r --model cat --resid-hist
+.venv/bin/python src/so_blend.py out/lgb_r15 out/lgb_r31 out/cat_r --name blend1
+# blend2  = blend1's runs + the same three with team history (and 3 seeds for lgb_r15t): scripts/so_overnight.sh
+```
 
 ## The day, hour by hour
 
