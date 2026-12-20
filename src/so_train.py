@@ -125,7 +125,7 @@ def attribute_prior(A_src, R_src, key_src, A_app, alpha, lam=10.0):
 
 
 def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50, keys=None, deterministic=False,
-                     nested=False, players=None):
+                     nested=False, players=None, s1=None):
     """Two-stage player effects. Stage 1: a situation-only model (no player history) gives each row an
     expected outcome mix, out-of-season. Stage 2: per player/matchup, the smoothed mean of (actual - expected),
     from other seasons for fit rows and from all fit rows for apply rows. Separates 'who' from 'when'."""
@@ -138,8 +138,11 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
                seed=0)
     if deterministic:
         prm.update(deterministic=True, force_row_wise=True)
+    s1 = s1 or {}
+    rounds = int(s1.pop("rounds", 250)) if s1 else 250
+    prm.update(s1)
     for fi, vi in folds:
-        m = lgb.train(prm, lgb.Dataset(Xb_fit.iloc[fi], y_fit[fi]), 250)
+        m = lgb.train(prm, lgb.Dataset(Xb_fit.iloc[fi], y_fit[fi]), rounds)
         P[vi] = m.predict(Xb_fit.iloc[vi])
         for j, x in enumerate(Xb_apply):
             Pa[j] += m.predict(x) / len(folds)
@@ -166,7 +169,7 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
                 if b_i == a_i:
                     continue
                 src = np.setdiff1d(fb, va)          # rows in neither the receiving fold nor the predicted fold
-                mb = lgb.train(prm, lgb.Dataset(Xb_fit.iloc[src], y_fit[src]), 250)
+                mb = lgb.train(prm, lgb.Dataset(Xb_fit.iloc[src], y_fit[src]), rounds)
                 Rv[vb] = np.eye(K)[y_fit[vb]] - mb.predict(Xb_fit.iloc[vb])
             Rn[a_i] = Rv
 
@@ -237,6 +240,7 @@ def main():
                     help="weights for validation log loss, early stopping (m3 only) and the decision rule")
     ap.add_argument("--max-season", type=int, default=None, help="drop seasons after this (chronological validation)")
     ap.add_argument("--nested-resid", action="store_true", help="fully nested cross-fitting in residual_history")
+    ap.add_argument("--s1-params", default="{}", help='stage-1 overrides incl. "rounds", e.g. \'{"rounds":500,"learning_rate":0.05}\'')
     ap.add_argument("--cold-prior", action="store_true",
                     help="attribute-conditioned residual priors for players (needs --resid-hist)")
     ap.add_argument("--dyn", action="store_true", help="add game-dynamics features (so_features.dyn_features)")
@@ -279,7 +283,8 @@ def main():
         bf, bv = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
         rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]), keys=rkeys,
                                        deterministic=a.stage1_deterministic, nested=a.nested_resid,
-                                       players=players if a.cold_prior else None)
+                                       players=players if a.cold_prior else None,
+                                       s1=json.loads(a.s1_params))
         log(f"residual history: {rf.shape[1]} features")
     Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist)
     if a.resid_hist:
@@ -327,7 +332,8 @@ def main():
             ba, bt = unify_categories([to_model_frame(Xall.copy()), to_model_frame(Xte.copy())])
             ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]), keys=rkeys,
                                            deterministic=a.stage1_deterministic, nested=a.nested_resid,
-                                           players=players if a.cold_prior else None)
+                                           players=players if a.cold_prior else None,
+                                           s1=json.loads(a.s1_params))
         Xa, (Xt,) = add_history(Xall.copy(), train, y, [Xte.copy()], [test], season_folds(train["season"]),
                                 a.alpha, a.hist)
         if a.resid_hist:
