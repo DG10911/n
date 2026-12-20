@@ -10,7 +10,9 @@ import numpy as np
 import pandas as pd
 
 CLASSES = ["dot", "single", "double", "four", "six", "wicket", "extra"]
-BASE = np.array([0.34, 0.30, 0.07, 0.11, 0.07, 0.06, 0.05])
+# base rates tilted so the final mix lands near real IPL death overs
+# (dot 19.5, single 37.1, double 8.7, four 11.4, six 8.1, wicket 8.0, extra 7.2; .context/research/cricket_domain.md)
+BASE = np.array([0.25, 0.37, 0.08, 0.10, 0.07, 0.06, 0.07])
 
 
 def simulate(n_matches: int, seed: int) -> pd.DataFrame:
@@ -62,6 +64,16 @@ def simulate(n_matches: int, seed: int) -> pd.DataFrame:
                     logit[5] += 0.03 * (speed - 135)
                     logit[3] += 0.02 * (speed - 135)
                     logit[5] -= 0.6 * settled
+                    # real over-by-over shape: over 16 -> 20 wickets x2, sixes up, dots down
+                    k = over - 16
+                    logit[5] += 0.18 * k
+                    logit[4] += 0.12 * k
+                    logit[0] -= 0.08 * k
+                    if over == 20 and ball == 6:
+                        logit[5] += 0.8                                   # last-ball run-outs
+                    if wkts >= 7:
+                        logit[0] += 0.4
+                        logit[4] -= 0.5
                     p = np.exp(logit) / np.exp(logit).sum()
                     y = rng.choice(len(CLASSES), p=p)
                     rows.append(dict(

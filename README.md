@@ -33,10 +33,10 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 | 10:45 | Note the public score: `src/check_submission.py ... --log 0.xxxx` | |
 | 10:45–12:30 | Feature work, one change at a time, LightGBM only. `out/experiments.csv` shows what helped. | |
 | 11:00 | Second terminal: `src/tune.py --data data/real --model lgb --minutes 40` | |
-| 12:30 | `./run_all.sh data/real r1 [--rescale ...]` (LightGBM + XGBoost + CatBoost + blend, ~15 min) | **#2** `out/r1_blend` |
+| 12:30 | `./run_all.sh data/real r1 [--rescale ...]` (LightGBM + CatBoost + blend + check; ~10 min at 120k rows, ~18 min at 250k) | **#2** `out/r1_blend` |
 | 13:00–17:00 | More features. Tune cat/xgb. Optionally add `--model lr` to a blend; the blend sets its weight to 0 if it doesn't help. | |
 | 17:00 | `./run_all.sh data/real r2 ...` with the best settings | **#3** only if OOF beats #2 by > 0.003 |
-| 18:30 | `./run_all.sh data/real final --seeds 3 ...` (~45 min) | **#4** |
+| 18:30 | `./run_all.sh data/real final --seeds 3 ...` (~30 min at 120k rows, ~55 min at 250k) | **#4** |
 | 21:00 | Spare: a fix, or a clearly better blend only | #5 by **21:30** |
 | **21:30** | Commit, push to GitHub, submit the link in the Submission tab. | |
 
@@ -46,6 +46,15 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 - Only upload files you'd accept as final: a lucky public score gets locked in as your final.
 - Run `check_submission.py` before every upload and `--log` the score after. It keeps the time, file, score,
   git commit and SHA-256 that prize verification needs.
+
+## Reading upload #1: public score vs your OOF score
+
+| Gap (public − OOF tuned) | Likely meaning | Do |
+|---|---|---|
+| within ±0.007 | CV is trustworthy | Choose everything by OOF from now on |
+| public **higher** by 0.01–0.05 | Expected in Hack4Hack datasets: train labels are noisy, test labels clean, so OOF underestimates | Fine. Keep choosing by OOF, and maybe try `--prune-noise 0.05` as one upload |
+| public **lower** by > 0.01 | A train→test shift the model hasn't handled | Re-read the starter notebook and the EDA drift section. Look for a missed `--rescale`, a column to `--drop`, or a different group split |
+| public very low (< argmax-level) | Wrong label mapping or id order | Re-run `check_submission.py` and check the label spelling against the problem statement |
 
 ## Reading the EDA (`src/eda.py`)
 
@@ -99,7 +108,7 @@ src/train.py    --data data/real --model lgb|xgb|cat|lr --name X    # one model,
                 [--prune-noise 0.05] [--adv-weight] [--group match_id|none] [--target col] [--lookahead]
 src/tune.py     --data data/real --model lgb --minutes 40           # Optuna -> out/params_lgb.json
 src/blend.py    out/A out/B out/C --data data/real --name blendX    # blend + re-tune class weights
-./run_all.sh    data/real TAG [train args]                          # lgb + xgb + cat + blend
+./run_all.sh    data/real TAG [train args]                          # lgb + cat + blend + check (MODELS="lgb xgb cat" to add xgb)
 src/check_submission.py FILE --data data/real [--log PUBLIC_SCORE] # validate before upload, log after
 ```
 
@@ -144,3 +153,15 @@ Hack4Hack-style simulator (`--noise 0.10 --speed-scale 0.85`: 10% flipped train 
 | rescale, CatBoost | 0.2614 | 0.2821 |
 | **rescale, blend LightGBM + CatBoost** | **0.2625** | **0.2822** |
 | + logistic regression in the blend | 0.2625 | 0.2822 (LR got weight 0) |
+
+## Dress rehearsal (20 Dec, `data/rehearsal`: 245k train rows, real-cricket class mix, 8% wrong labels, hidden ×0.9 scaling)
+
+Followed this README blind:
+
+| Step | Result | Time | Peak RAM |
+|---|---|---|---|
+| `eda.py` | Found `ball_speed` scaled ×0.900, next-row decode 85%, additive generator | 21 s | 0.5 GB |
+| LightGBM + `--rescale` | held-out 0.2766 (OOF 0.2586: noisy train labels make OOF read low) | 4.7 min | 0.85 GB |
+| same without the rescale | held-out 0.2642 (**−0.012 for missing the trap**) | 3.9 min | |
+| `check_submission.py` | OK | 1 s | |
+| run_all (lgb + xgb + cat + blend) | held-out **0.2784**; xgb blend weight 0 (3rd time) → dropped from default | 22 min | 0.85 GB |

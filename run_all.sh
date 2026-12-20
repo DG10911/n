@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Release-day full pipeline: data report -> 3 models -> blend.
-# Usage: ./run_all.sh [data_dir] [tag] [extra train.py args...]
-#   ./run_all.sh data/real r1
-#   ./run_all.sh data/real r2 --seeds 3          # final, steadier version
+# Release-day full pipeline: data report -> models -> blend -> submission check.
+# Usage: [MODELS="lgb cat"] ./run_all.sh [data_dir] [tag] [extra train.py args...]
+#   ./run_all.sh data/real r1 --rescale ball_speed=0.9
+#   ./run_all.sh data/real final --seeds 3 --rescale ball_speed=0.9
+#   MODELS="lgb xgb cat" ./run_all.sh data/real r2      # include XGBoost (got blend weight 0 in all 3 tests)
+# Timing at 245k train rows: lgb ~4 min, cat ~13 min, xgb ~6 min, blend ~1 min; x3 with --seeds 3.
 # Models run one after another (8 GB RAM). Logs go to out/<tag>_*.log.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,7 +15,8 @@ mkdir -p out
 EDA="out/eda_$(basename "$DATA").txt"
 [ -f "$EDA" ] || $PY src/eda.py --data "$DATA" | tee "$EDA"
 
-for M in lgb xgb cat; do
+MODELS=${MODELS:-lgb cat}
+for M in $MODELS; do
   echo "=== $M"
   P=(); [ -f "out/params_$M.json" ] && P=(--params "out/params_$M.json" --lr 0.03)
   $PY src/train.py --data "$DATA" --model "$M" --name "${TAG}_$M" ${P[@]+"${P[@]}"} "$@" 2>&1 \
@@ -21,6 +24,8 @@ for M in lgb xgb cat; do
 done
 
 echo "=== blend"
-$PY src/blend.py "out/${TAG}_lgb" "out/${TAG}_xgb" "out/${TAG}_cat" --data "$DATA" --name "${TAG}_blend" 2>&1 \
+RUNS=(); for M in $MODELS; do RUNS+=("out/${TAG}_$M"); done
+$PY src/blend.py "${RUNS[@]}" --data "$DATA" --name "${TAG}_blend" 2>&1 \
   | tee "out/${TAG}_blend.log" | grep -E "logloss|weights|wrote"
-echo "Upload: out/${TAG}_blend/submission.csv"
+$PY src/check_submission.py "out/${TAG}_blend/submission.csv" --data "$DATA" | tail -3
+echo "Candidate upload: out/${TAG}_blend/submission.csv  (after uploading: src/check_submission.py ... --log SCORE)"
