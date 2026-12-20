@@ -348,11 +348,13 @@ def record_experiment(out_root, name, model, f1_tuned, logloss, extra=""):
     """Append one line per run to out/experiments.csv: the day's scoreboard of what helped."""
     path = Path(out_root) / "experiments.csv"
     new = not path.exists()
-    with open(path, "a") as f:
+    import csv
+    with open(path, "a", newline="") as f:
+        wr = csv.writer(f)
         if new:
-            f.write("time,name,model,oof_f1_tuned,oof_logloss,settings\n")
-        f.write(f"{time.strftime('%H:%M')},{name},{model},{f1_tuned:.4f},{logloss:.4f},\"{extra}\"\n")
-    rows = pd.read_csv(path).sort_values("oof_f1_tuned", ascending=False)
+            wr.writerow(["time", "name", "model", "oof_f1_tuned", "oof_logloss", "settings"])
+        wr.writerow([time.strftime("%H:%M"), name, model, f"{f1_tuned:.4f}", f"{logloss:.4f}", extra])
+    rows = pd.read_csv(path, on_bad_lines="skip").sort_values("oof_f1_tuned", ascending=False)
     log("best runs so far:\n" + rows.head(5).to_string(index=False))
 
 
