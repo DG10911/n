@@ -169,7 +169,7 @@ def main():
     Xf, Xv = Xall[~va].reset_index(drop=True), Xall[va].reset_index(drop=True)
     yf, yv = y[~va], y[va]
     if a.resid_hist:
-        bf, (bv,) = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
+        bf, bv = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
         rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]))
         log(f"residual history: {rf.shape[1]} features")
     Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist)
@@ -212,7 +212,7 @@ def main():
     # ---------------- final: fit all seasons, predict 2026
     if not a.no_final:
         if a.resid_hist:
-            ba, (bt,) = unify_categories([to_model_frame(Xall.copy()), to_model_frame(Xte.copy())])
+            ba, bt = unify_categories([to_model_frame(Xall.copy()), to_model_frame(Xte.copy())])
             ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]))
         Xa, (Xt,) = add_history(Xall.copy(), train, y, [Xte.copy()], [test], season_folds(train["season"]),
                                 a.alpha, a.hist)
