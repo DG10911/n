@@ -150,11 +150,12 @@ def history_keys(df, X):
 OPTIONAL_KEYS = {"team", "team_btype", "bat_after"}
 
 
-def _rates(keys_fit, Y_fit, keys_apply, prior, alpha):
-    d = pd.DataFrame(Y_fit)
+def _rates(keys_fit, Y_fit, keys_apply, prior, alpha, wts=None):
+    wts = np.ones(len(Y_fit)) if wts is None else np.asarray(wts, float)
+    d = pd.DataFrame(Y_fit * wts[:, None])
     d["k"] = keys_fit.values
     g = d.groupby("k")
-    sums, cnt = g.sum(), g.size()
+    sums = g.sum(); cnt = pd.Series(wts).groupby(keys_fit.values).sum().reindex(sums.index)
     rates = (sums.values + alpha * prior) / (cnt.values[:, None] + alpha)
     tab = pd.DataFrame(rates, index=sums.index)
     out = tab.reindex(keys_apply.values).values
@@ -162,7 +163,14 @@ def _rates(keys_fit, Y_fit, keys_apply, prior, alpha):
     return np.where(np.isnan(out), prior, out), n
 
 
-def add_history(X_fit, df_fit, y_fit, X_apply_list, df_apply_list, folds_fit, alpha=30, keep=None):
+def season_decay(src_seasons, target_season, decay):
+    """Weight of a source row for a receiving season: decay^(|lag| - 1); None/1.0 = no decay."""
+    if decay is None or decay == 1.0:
+        return None
+    return decay ** (np.abs(target_season - np.asarray(src_seasons)) - 1)
+
+
+def add_history(X_fit, df_fit, y_fit, X_apply_list, df_apply_list, folds_fit, alpha=30, keep=None, decay=None):
     """Target-encode history keys. Rows in the fitting set are encoded from OTHER folds (folds = seasons, so
     a player's own season never leaks and some players look 'new', like 2026). Apply sets use all fit rows."""
     K = len(CLASSES)
@@ -176,14 +184,17 @@ def add_history(X_fit, df_fit, y_fit, X_apply_list, df_apply_list, folds_fit, al
     for name in names:
         enc = np.zeros((len(X_fit), K))
         cnt = np.zeros(len(X_fit))
+        sf = df_fit["season"].values
         for fit_idx, val_idx in folds_fit:
-            r, n = _rates(kf[name].iloc[fit_idx], Y[fit_idx], kf[name].iloc[val_idx], prior, alpha)
+            r, n = _rates(kf[name].iloc[fit_idx], Y[fit_idx], kf[name].iloc[val_idx], prior, alpha,
+                          season_decay(sf[fit_idx], sf[val_idx][0], decay))
             enc[val_idx], cnt[val_idx] = r, n
         for k, c in enumerate(CLASSES):
             out_fit[f"h_{name}_{c}"] = enc[:, k]
         out_fit[f"h_{name}_n"] = np.log1p(cnt)
         for j in range(len(X_apply_list)):
-            r, n = _rates(kf[name], Y, ka[j][name], prior, alpha)
+            r, n = _rates(kf[name], Y, ka[j][name], prior, alpha,
+                          season_decay(sf, df_apply_list[j]["season"].values[0], decay))
             for k, c in enumerate(CLASSES):
                 out_apply[j][f"h_{name}_{c}"] = r[:, k]
             out_apply[j][f"h_{name}_n"] = np.log1p(n)

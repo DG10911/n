@@ -152,7 +152,7 @@ def attribute_prior(A_src, R_src, key_src, A_app, alpha, lam=10.0):
 
 
 def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50, keys=None, deterministic=False,
-                     nested=False, players=None, s1=None):
+                     nested=False, players=None, s1=None, decay=None):
     """Two-stage player effects. Stage 1: a situation-only model (no player history) gives each row an
     expected outcome mix, out-of-season. Stage 2: per player/matchup, the smoothed mean of (actual - expected),
     from other seasons for fit rows and from all fit rows for apply rows. Separates 'who' from 'when'."""
@@ -178,11 +178,16 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
     ka = [history_keys(d, x) for d, x in zip(df_apply, Xb_apply)]
     names = keys or ["bat", "bowl", "ns", "bat_btype", "bowl_hand", "bowl_plan", "bowl_after", "bat_bowl"]
 
-    def enc(kfit, Rfit, kapp):
-        d = pd.DataFrame(Rfit)
+    from so_features import season_decay
+    sf = df_fit["season"].values
+
+    def enc(kfit, Rfit, kapp, wts=None):
+        wts = np.ones(len(Rfit)) if wts is None else wts
+        d = pd.DataFrame(Rfit * wts[:, None])
         d["k"] = kfit.values
         g = d.groupby("k")
-        tab = g.sum() / (g.size().values[:, None] + alpha)
+        cnt = pd.Series(wts).groupby(kfit.values).sum().reindex(g.sum().index)
+        tab = g.sum() / (cnt.values[:, None] + alpha)
         return np.nan_to_num(tab.reindex(kapp.values).values)
 
     # Nested cross-fitting: R of the *source* rows used to encode receiving fold v must come from stage-1 models
@@ -229,11 +234,12 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
     for nm in names:
         e = np.zeros((len(y_fit), K))
         for f_i, (fi, vi) in enumerate(folds):
-            e[vi] = enc(kf[nm].iloc[fi], (Rn[f_i] if nested else R)[fi], kf[nm].iloc[vi])
+            e[vi] = enc(kf[nm].iloc[fi], (Rn[f_i] if nested else R)[fi], kf[nm].iloc[vi],
+                        season_decay(sf[fi], sf[vi][0], decay))
         for k, c in enumerate(CLASSES):
             out_fit[f"r_{nm}_{c}"] = e[:, k]
         for j in range(len(Xb_apply)):
-            ea = enc(kf[nm], R, ka[j][nm])
+            ea = enc(kf[nm], R, ka[j][nm], season_decay(sf, df_apply[j]["season"].values[0], decay))
             for k, c in enumerate(CLASSES):
                 out_app[j][f"r_{nm}_{c}"] = ea[:, k]
     stage1 = {f"s1_{c}": P[:, k] for k, c in enumerate(CLASSES)}
@@ -267,6 +273,7 @@ def main():
                     help="weights for validation log loss, early stopping (m3 only) and the decision rule")
     ap.add_argument("--max-season", type=int, default=None, help="drop seasons after this (chronological validation)")
     ap.add_argument("--nested-resid", action="store_true", help="fully nested cross-fitting in residual_history")
+    ap.add_argument("--decay", type=float, default=None, help="time decay of history by season lag, e.g. 0.7")
     ap.add_argument("--s1-params", default="{}", help='stage-1 overrides incl. "rounds", e.g. \'{"rounds":500,"learning_rate":0.05}\'')
     ap.add_argument("--cold-prior", action="store_true",
                     help="attribute-conditioned residual priors for players (needs --resid-hist)")
@@ -311,9 +318,10 @@ def main():
         rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]), keys=rkeys,
                                        deterministic=a.stage1_deterministic, nested=a.nested_resid,
                                        players=players if a.cold_prior else None,
-                                       s1=json.loads(a.s1_params))
+                                       s1=json.loads(a.s1_params), decay=a.decay)
         log(f"residual history: {rf.shape[1]} features")
-    Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist)
+    Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist,
+                            decay=a.decay)
     if a.resid_hist:
         Xf, Xv = pd.concat([Xf, rf], axis=1), pd.concat([Xv, rv], axis=1)
     drop = [c for c in a.drop if c in Xf.columns]
@@ -360,9 +368,9 @@ def main():
             ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]), keys=rkeys,
                                            deterministic=a.stage1_deterministic, nested=a.nested_resid,
                                            players=players if a.cold_prior else None,
-                                           s1=json.loads(a.s1_params))
+                                           s1=json.loads(a.s1_params), decay=a.decay)
         Xa, (Xt,) = add_history(Xall.copy(), train, y, [Xte.copy()], [test], season_folds(train["season"]),
-                                a.alpha, a.hist)
+                                a.alpha, a.hist, decay=a.decay)
         if a.resid_hist:
             Xa, Xt = pd.concat([Xa, ra], axis=1), pd.concat([Xt, rt], axis=1)
         Xa, Xt = Xa.drop(columns=drop), Xt.drop(columns=drop)
