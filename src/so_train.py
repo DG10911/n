@@ -34,6 +34,15 @@ def test_like_weights(X_val, X_test):
     return w / w.mean()
 
 
+def m3_weights(df):
+    """Test sampling (src/exp/sampling.py): uniform match -> uniform innings -> uniform delivery.
+    Row weight = 1 / (innings with death overs in the match x balls in that innings), normalised to mean 1."""
+    n_inn = df.groupby(["match_id", "innings"])["id"].transform("size")
+    n_av = df.groupby("match_id")["innings"].transform("nunique")
+    w = 1.0 / (n_av * n_inn)
+    return (w / w.mean()).values
+
+
 def unify_categories(frames):
     cats = [c for c in frames[0].columns if str(frames[0][c].dtype) == "category"]
     for c in cats:
@@ -56,13 +65,13 @@ def params_for(model, seed, lr):
     raise ValueError(model)
 
 
-def fit_predict(model, params, Xtr, ytr, Xva=None, yva=None, n_iter=None, w=None):
+def fit_predict(model, params, Xtr, ytr, Xva=None, yva=None, n_iter=None, w=None, wva=None):
     """Early-stop on (Xva, yva) if given, else train exactly n_iter rounds. Returns (predict_fn, iters)."""
     if model == "lgb":
         import lightgbm as lgb
         dtr = lgb.Dataset(Xtr, ytr, weight=w)
         if Xva is not None:
-            m = lgb.train(params, dtr, 20000, valid_sets=[lgb.Dataset(Xva, yva, reference=dtr)],
+            m = lgb.train(params, dtr, 20000, valid_sets=[lgb.Dataset(Xva, yva, weight=wva, reference=dtr)],
                           callbacks=[lgb.early_stopping(200, verbose=False), lgb.log_evaluation(500)])
             return (lambda X: m.predict(X, num_iteration=m.best_iteration)), m.best_iteration, m
         m = lgb.train(params, dtr, n_iter)
@@ -74,7 +83,7 @@ def fit_predict(model, params, Xtr, ytr, Xva=None, yva=None, n_iter=None, w=None
         if Xva is not None:
             m = CatBoostClassifier(iterations=20000, early_stopping_rounds=300, **params)
             m.fit(Pool(conv(Xtr), ytr, cat_features=cats, weight=w),
-                  eval_set=Pool(conv(Xva), yva, cat_features=cats))
+                  eval_set=Pool(conv(Xva), yva, cat_features=cats, weight=wva))
             return (lambda X: m.predict_proba(conv(X))), m.get_best_iteration() + 1, m
         m = CatBoostClassifier(iterations=n_iter, **params)
         m.fit(Pool(conv(Xtr), ytr, cat_features=cats, weight=w))
@@ -87,7 +96,8 @@ def season_folds(seasons):
     return [(np.where(s != v)[0], np.where(s == v)[0]) for v in sorted(set(s))]
 
 
-def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50, keys=None):
+def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50, keys=None, deterministic=False,
+                     nested=False):
     """Two-stage player effects. Stage 1: a situation-only model (no player history) gives each row an
     expected outcome mix, out-of-season. Stage 2: per player/matchup, the smoothed mean of (actual - expected),
     from other seasons for fit rows and from all fit rows for apply rows. Separates 'who' from 'when'."""
@@ -98,6 +108,8 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
     prm = dict(objective="multiclass", num_class=K, learning_rate=0.08, num_leaves=63, min_child_samples=200,
                feature_fraction=0.6, bagging_fraction=0.8, bagging_freq=1, lambda_l2=10, verbose=-1, num_threads=0,
                seed=0)
+    if deterministic:
+        prm.update(deterministic=True, force_row_wise=True)
     for fi, vi in folds:
         m = lgb.train(prm, lgb.Dataset(Xb_fit.iloc[fi], y_fit[fi]), 250)
         P[vi] = m.predict(Xb_fit.iloc[vi])
@@ -115,11 +127,26 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
         tab = g.sum() / (g.size().values[:, None] + alpha)
         return np.nan_to_num(tab.reindex(kapp.values).values)
 
+    # Nested cross-fitting: R of the *source* rows used to encode receiving fold v must come from stage-1 models
+    # that never saw fold v either. Otherwise row i's label reaches its own feature through the stage-1 fit.
+    Rn = {}
+    if nested:
+        assert len(folds) >= 3, "--nested-resid needs at least 3 fit seasons"
+        for a_i, (fa, va) in enumerate(folds):
+            Rv = np.zeros((len(y_fit), K))
+            for b_i, (fb, vb) in enumerate(folds):
+                if b_i == a_i:
+                    continue
+                src = np.setdiff1d(fb, va)          # rows in neither the receiving fold nor the predicted fold
+                mb = lgb.train(prm, lgb.Dataset(Xb_fit.iloc[src], y_fit[src]), 250)
+                Rv[vb] = np.eye(K)[y_fit[vb]] - mb.predict(Xb_fit.iloc[vb])
+            Rn[a_i] = Rv
+
     out_fit, out_app = {}, [dict() for _ in Xb_apply]
     for nm in names:
         e = np.zeros((len(y_fit), K))
-        for fi, vi in folds:
-            e[vi] = enc(kf[nm].iloc[fi], R[fi], kf[nm].iloc[vi])
+        for f_i, (fi, vi) in enumerate(folds):
+            e[vi] = enc(kf[nm].iloc[fi], (Rn[f_i] if nested else R)[fi], kf[nm].iloc[vi])
         for k, c in enumerate(CLASSES):
             out_fit[f"r_{nm}_{c}"] = e[:, k]
         for j in range(len(Xb_apply)):
@@ -151,6 +178,13 @@ def main():
     ap.add_argument("--resid-hist", action="store_true", help="add two-stage residual player effects")
     ap.add_argument("--params", default="{}", help='JSON overrides, e.g. \'{"num_leaves": 127}\'')
     ap.add_argument("--out", default="out")
+    # research-programme options (all opt-in; defaults reproduce the original recipe exactly)
+    ap.add_argument("--train-weight", choices=["none", "m3"], default="none", help="sample weights for training")
+    ap.add_argument("--eval-weight", choices=["cell", "m3"], default="cell",
+                    help="weights for validation log loss, early stopping (m3 only) and the decision rule")
+    ap.add_argument("--max-season", type=int, default=None, help="drop seasons after this (chronological validation)")
+    ap.add_argument("--nested-resid", action="store_true", help="fully nested cross-fitting in residual_history")
+    ap.add_argument("--stage1-deterministic", action="store_true", help="deterministic stage-1 LightGBM")
     a = ap.parse_args()
     from so_features import OPTIONAL_KEYS
     RESID_DEFAULT = ["bat", "bowl", "ns", "bat_btype", "bowl_hand", "bowl_plan", "bowl_after", "bat_bowl"]
@@ -169,6 +203,8 @@ def main():
     od.mkdir(parents=True, exist_ok=True)
 
     train, test, players, venues = load(a.data)
+    if a.max_season is not None:
+        train = train[train["season"] <= a.max_season].reset_index(drop=True)
     y = pd.Categorical(train["label"], categories=CLASSES).codes.astype(int)
     assert (y >= 0).all(), "unexpected label values"
     Xall = base_features(train, players, venues)
@@ -182,7 +218,8 @@ def main():
     yf, yv = y[~va], y[va]
     if a.resid_hist:
         bf, bv = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
-        rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]), keys=rkeys)
+        rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]), keys=rkeys,
+                                       deterministic=a.stage1_deterministic, nested=a.nested_resid)
         log(f"residual history: {rf.shape[1]} features")
     Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist)
     if a.resid_hist:
@@ -192,11 +229,14 @@ def main():
     Xf, Xv = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
     log(f"validation: fit {Xf.shape}, valid {Xv.shape}, {len(Xf.columns)} features")
 
-    wv = test_like_weights(Xall[va].reset_index(drop=True), Xte)
+    wv = m3_weights(val_df) if a.eval_weight == "m3" else test_like_weights(Xall[va].reset_index(drop=True), Xte)
+    wf = m3_weights(fit_df) if a.train_weight == "m3" else None
+    wes = wv if a.eval_weight == "m3" else None
+    np.save(od / "val_ids.npy", val_df["id"].values.astype(str))
     pv = np.zeros((len(yv), K))
     iters = []
     for seed in range(a.seeds):
-        pred, it, m = fit_predict(a.model, {**params_for(a.model, seed, a.lr), **extra}, Xf, yf, Xv, yv)
+        pred, it, m = fit_predict(a.model, {**params_for(a.model, seed, a.lr), **extra}, Xf, yf, Xv, yv, w=wf, wva=wes)
         pv += pred(Xv) / a.seeds
         iters.append(int(it))
         log(f"seed {seed}: best iter {it}")
@@ -225,7 +265,8 @@ def main():
     if not a.no_final:
         if a.resid_hist:
             ba, bt = unify_categories([to_model_frame(Xall.copy()), to_model_frame(Xte.copy())])
-            ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]), keys=rkeys)
+            ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]), keys=rkeys,
+                                           deterministic=a.stage1_deterministic, nested=a.nested_resid)
         Xa, (Xt,) = add_history(Xall.copy(), train, y, [Xte.copy()], [test], season_folds(train["season"]),
                                 a.alpha, a.hist)
         if a.resid_hist:
@@ -235,7 +276,8 @@ def main():
         n_final = int(np.mean(iters) * a.iter_scale)
         pt = np.zeros((len(Xt), K))
         for seed in range(a.seeds):
-            pred, _, _ = fit_predict(a.model, {**params_for(a.model, seed, a.lr), **extra}, Xa, y, n_iter=n_final)
+            pred, _, _ = fit_predict(a.model, {**params_for(a.model, seed, a.lr), **extra}, Xa, y, n_iter=n_final,
+                                     w=m3_weights(train) if a.train_weight == "m3" else None)
             pt += pred(Xt) / a.seeds
         log(f"final: refit on {len(Xa)} rows for {n_final} rounds")
         np.save(od / "test_proba.npy", pt)

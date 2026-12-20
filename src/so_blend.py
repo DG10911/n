@@ -24,6 +24,8 @@ def main():
     ap.add_argument("--data", default="data/real")
     ap.add_argument("--name", default="blend")
     ap.add_argument("--out", default="out")
+    ap.add_argument("--eval-weight", choices=["saved", "m3"], default="saved",
+                    help="saved = the members' val_weights.npy (original); m3 = test-sampling weights (src/exp/sampling.py)")
     a = ap.parse_args()
     runs = [Path(r) for r in a.runs]
     metas = [json.load(open(r / "run.json")) for r in runs]
@@ -33,6 +35,12 @@ def main():
     test_ids = pd.read_csv(f"{a.data}/test.csv", usecols=["id"])["id"]
     yv = pd.Categorical(train.loc[train.season == vs.pop(), "label"], categories=CLASSES).codes.astype(int)
     wv = np.load(runs[0] / "val_weights.npy")
+    ids = [np.load(r / "val_ids.npy", allow_pickle=True) for r in runs if (r / "val_ids.npy").exists()]
+    assert all(np.array_equal(ids[0], i) for i in ids), "members validated on different rows"
+    if a.eval_weight == "m3":
+        from so_train import m3_weights
+        full = pd.read_csv(f"{a.data}/train.csv", usecols=["id", "match_id", "season", "innings"])
+        wv = m3_weights(full[full.season == metas[0]["args"]["valid_season"]].reset_index(drop=True))
     pvs = [np.load(r / "val_proba.npy") for r in runs]
     has_test = all((r / "test_proba.npy").exists() for r in runs)
     pts = [np.load(r / "test_proba.npy") for r in runs] if has_test else None
