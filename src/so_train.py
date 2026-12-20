@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score, log_loss
 
-from so_features import CLASSES, add_history, base_features, load, to_model_frame
+from so_features import CLASSES, add_history, base_features, dyn_features, load, to_model_frame
 from train import log, macro_f1_fast, record_experiment, tune_class_weights
 
 K = len(CLASSES)
@@ -96,8 +96,36 @@ def season_folds(seasons):
     return [(np.where(s != v)[0], np.where(s == v)[0]) for v in sorted(set(s))]
 
 
+def player_attributes(df, col, players):
+    """Numeric attribute matrix for the player in df[col] (for attribute-conditioned priors)."""
+    p = players.set_index("player_id").reindex(df[col].values)
+    season = pd.to_numeric(df["season"], errors="coerce").values
+    A = pd.DataFrame({"sr": p["career_strike_rate"].values, "avg": p["career_bat_avg"].values,
+                      "econ": p["career_economy"].values, "bsr": p["career_bowl_sr"].values,
+                      "age": season - p["born"].values, "exp": season - p["debut_season"].values}, index=df.index)
+    A = A.fillna(A.median())
+    for c in ["role", "bat_hand", "bowl_style"]:
+        A = A.join(pd.get_dummies(p[c].astype(str).values, prefix=c).set_index(df.index).astype(float))
+    A = A.join(pd.get_dummies(df["league"].astype(str), prefix="lg").astype(float))
+    return A
+
+
+def attribute_prior(A_src, R_src, key_src, A_app, alpha, lam=10.0):
+    """Ridge from player attributes to the player's mean residual (player-level, weighted by n/(n+alpha)).
+    Returns the predicted residual vector for every apply row."""
+    from sklearn.linear_model import Ridge
+    d = pd.DataFrame(R_src); d["k"] = key_src.values
+    g = d.groupby("k"); m = g.mean(); n = g.size()
+    Ap = A_src.groupby(key_src.values).first().reindex(m.index)
+    cols = sorted(set(A_src.columns) | set(A_app.columns))
+    Ap = Ap.reindex(columns=cols, fill_value=0.0); Aa = A_app.reindex(columns=cols, fill_value=0.0)
+    mu, sd = Ap.mean(), Ap.std().replace(0, 1)
+    r = Ridge(alpha=lam).fit((Ap - mu) / sd, m.values, sample_weight=(n / (n + alpha)).values)
+    return r.predict((Aa - mu) / sd)
+
+
 def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50, keys=None, deterministic=False,
-                     nested=False):
+                     nested=False, players=None):
     """Two-stage player effects. Stage 1: a situation-only model (no player history) gives each row an
     expected outcome mix, out-of-season. Stage 2: per player/matchup, the smoothed mean of (actual - expected),
     from other seasons for fit rows and from all fit rows for apply rows. Separates 'who' from 'when'."""
@@ -143,6 +171,31 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
             Rn[a_i] = Rv
 
     out_fit, out_app = {}, [dict() for _ in Xb_apply]
+    # attribute-conditioned priors for player keys (--cold-prior): smoothing target = predicted residual, not 0.
+    # Fit rows: prior model fitted on the source (other-season) rows only. Adds rc_* (encoding) and cp_* (prior).
+    pcol = {"bat": "batter_id", "ns": "non_striker_id", "bowl": "bowler_id"}
+    if players is not None:
+        Rsrc = (lambda f_i: Rn[f_i]) if nested else (lambda f_i: R)
+        for nm, col in pcol.items():
+            Af, Aa = player_attributes(df_fit, col, players), [player_attributes(d, col, players) for d in df_apply]
+            e, cp = np.zeros((len(y_fit), K)), np.zeros((len(y_fit), K))
+            for f_i, (fi, vi) in enumerate(folds):
+                Rs = Rsrc(f_i)
+                pri = attribute_prior(Af.iloc[fi], Rs[fi], kf[nm].iloc[fi], Af.iloc[vi], alpha)
+                d = pd.DataFrame(Rs[fi]); d["k"] = kf[nm].iloc[fi].values; g = d.groupby("k")
+                kv = kf[nm].iloc[vi].values
+                sm = g.sum().reindex(kv).fillna(0).values; n = g.size().reindex(kv).fillna(0).values
+                e[vi] = (sm + alpha * pri) / (n[:, None] + alpha); cp[vi] = pri
+            for k, c in enumerate(CLASSES):
+                out_fit[f"rc_{nm}_{c}"], out_fit[f"cp_{nm}_{c}"] = e[:, k], cp[:, k]
+            d = pd.DataFrame(R); d["k"] = kf[nm].values; g = d.groupby("k")
+            for j in range(len(Xb_apply)):
+                pri = attribute_prior(Af, R, kf[nm], Aa[j], alpha)
+                kv = ka[j][nm].values
+                sm = g.sum().reindex(kv).fillna(0).values; n = g.size().reindex(kv).fillna(0).values
+                ea = (sm + alpha * pri) / (n[:, None] + alpha)
+                for k, c in enumerate(CLASSES):
+                    out_app[j][f"rc_{nm}_{c}"], out_app[j][f"cp_{nm}_{c}"] = ea[:, k], pri[:, k]
     for nm in names:
         e = np.zeros((len(y_fit), K))
         for f_i, (fi, vi) in enumerate(folds):
@@ -184,6 +237,9 @@ def main():
                     help="weights for validation log loss, early stopping (m3 only) and the decision rule")
     ap.add_argument("--max-season", type=int, default=None, help="drop seasons after this (chronological validation)")
     ap.add_argument("--nested-resid", action="store_true", help="fully nested cross-fitting in residual_history")
+    ap.add_argument("--cold-prior", action="store_true",
+                    help="attribute-conditioned residual priors for players (needs --resid-hist)")
+    ap.add_argument("--dyn", action="store_true", help="add game-dynamics features (so_features.dyn_features)")
     ap.add_argument("--stage1-deterministic", action="store_true", help="deterministic stage-1 LightGBM")
     a = ap.parse_args()
     from so_features import OPTIONAL_KEYS
@@ -209,6 +265,9 @@ def main():
     assert (y >= 0).all(), "unexpected label values"
     Xall = base_features(train, players, venues)
     Xte = base_features(test, players, venues)
+    if a.dyn:
+        Xall = pd.concat([Xall, dyn_features(train, Xall)], axis=1)
+        Xte = pd.concat([Xte, dyn_features(test, Xte)], axis=1)
     log(f"base features: {Xall.shape[1]}")
 
     # ---------------- validation: fit 2022-24, evaluate 2025
@@ -219,7 +278,8 @@ def main():
     if a.resid_hist:
         bf, bv = unify_categories([to_model_frame(Xf), to_model_frame(Xv)])
         rf, (rv,) = residual_history(bf, fit_df, yf, [bv], [val_df], season_folds(fit_df["season"]), keys=rkeys,
-                                       deterministic=a.stage1_deterministic, nested=a.nested_resid)
+                                       deterministic=a.stage1_deterministic, nested=a.nested_resid,
+                                       players=players if a.cold_prior else None)
         log(f"residual history: {rf.shape[1]} features")
     Xf, (Xv,) = add_history(Xf, fit_df, yf, [Xv], [val_df], season_folds(fit_df["season"]), a.alpha, a.hist)
     if a.resid_hist:
@@ -266,7 +326,8 @@ def main():
         if a.resid_hist:
             ba, bt = unify_categories([to_model_frame(Xall.copy()), to_model_frame(Xte.copy())])
             ra, (rt,) = residual_history(ba, train, y, [bt], [test], season_folds(train["season"]), keys=rkeys,
-                                           deterministic=a.stage1_deterministic, nested=a.nested_resid)
+                                           deterministic=a.stage1_deterministic, nested=a.nested_resid,
+                                           players=players if a.cold_prior else None)
         Xa, (Xt,) = add_history(Xall.copy(), train, y, [Xte.copy()], [test], season_folds(train["season"]),
                                 a.alpha, a.hist)
         if a.resid_hist:

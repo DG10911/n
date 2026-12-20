@@ -97,6 +97,35 @@ def base_features(df, players, venues):
     return X
 
 
+def dyn_features(df, X):
+    """Opt-in (--dyn) game-dynamics features that the base set lacks. Only the row's own columns are used.
+    Known sequence = tokens of this_over, or [prev_ball] at the start of an over (prev_ball writes 3 runs as '2')."""
+    seq = df["this_over"].fillna("").str.split()
+    seq = [t if t else [pb] for t, pb in zip(seq, df["prev_ball"].astype(str))]
+    runs = {".": 0, "1": 1, "2": 2, "3": 3, "4": 4, "6": 6, "W": 0, "wd": 1}
+    o = pd.DataFrame(index=df.index)
+    o["dy_last3"] = [" ".join(t[-3:]) for t in seq]
+    o["dy_run_len"] = [next((i for i, x in enumerate(reversed(t)) if x != t[-1]), len(t)) for t in seq]
+    o["dy_runs_last2"] = [sum(runs.get(x, 0) for x in t[-2:]) for t in seq]
+    o["dy_runs_last3"] = [sum(runs.get(x, 0) for x in t[-3:]) for t in seq]
+    o["dy_since_wkt"] = [next((i for i, x in enumerate(reversed(t)) if x == "W"), 9) for t in seq]
+    for name, toks in [("bnd", ("4", "6")), ("wkt", ("W",)), ("dot", (".",)), ("wd", ("wd",)), ("rot", ("1", "2", "3"))]:
+        o[f"dy_ewm_{name}"] = [sum(0.5 ** i for i, x in enumerate(reversed(t)) if x in toks) for t in seq]
+    pb = df["prev_ball"].astype(str)
+    press = pd.cut(X["rrr"], [-np.inf, 6, 9, 12, 15, np.inf], labels=False).fillna(-1).astype(int).astype(str)
+    o["dy_pb_plan_pitch"] = pb + "|" + df["field_plan"].astype(str) + "|" + df["pitch"].astype(str)
+    o["dy_pb_over_press"] = pb + "|" + df["over"].astype(str) + "|" + press
+    o["dy_pb_first"] = pb + "|" + (X["ov_len"] == 0).astype(int).astype(str)
+    o["dy_fo_plan"] = df["fielders_out"].astype(str) + "|" + df["field_plan"].astype(str)
+    bl = X["balls_remaining"].clip(lower=1)
+    o["dy_need_ratio"] = X["runs_needed"] / bl
+    for t in (1.0, 1.5, 2.0, 3.0):
+        o[f"dy_need_gt{t}"] = (o["dy_need_ratio"] > t).astype(float).where(X["innings"] == 2)
+    o["dy_rrr_gt12"] = (X["rrr"] > 12).astype(float).where(X["innings"] == 2)
+    o["dy_finish6"] = ((X["runs_needed"] <= 6) & (X["innings"] == 2)).astype(int)
+    return o
+
+
 # ----------------------------------------------------------------------------- player history (target encoding)
 
 def history_keys(df, X):
