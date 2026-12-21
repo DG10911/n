@@ -20,7 +20,7 @@ import so_form
 
 K_FOLDS = int(os.environ.get("FORM_FOLDS", "5"))
 _STATE = {"xf": False}
-_orig = {n: getattr(so_form, n) for n in ("_lomo", "_lomo_lookup", "_faced_lookup")}
+_orig = {n: getattr(so_form, n, None) for n in ("_lomo", "_lomo_lookup", "_faced_lookup")}
 
 
 def _fold(match):
