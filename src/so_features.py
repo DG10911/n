@@ -144,10 +144,25 @@ def history_keys(df, X):
         "team": df["batting_team"].astype(str),
         "team_btype": df["batting_team"].astype(str) + "|" + X["bowl_type"].astype(str),
         "bat_after": df["batter_id"].astype(str) + "|" + df["prev_ball"].astype(str),
+        # opt-in: state of the over so far (length, boundaries, wides, wickets, dots, last token). Within-over momentum
+        # is strong and stable across seasons (P(boundary) 0.15/0.29/0.44/0.59 after 0/1/2/3 earlier boundaries;
+        # extras non-monotone in earlier wides) and the trees under-fit its extremes.
+        "ov_state": _over_state(df),
     }
 
 
-OPTIONAL_KEYS = {"team", "team_btype", "bat_after"}
+OPTIONAL_KEYS = {"team", "team_btype", "bat_after", "ov_state"}
+
+
+def _over_state(df):
+    toks = df["this_over"].fillna("").str.split()
+    pb = df["prev_ball"].astype(str)
+    def key(t, p):
+        if not t:
+            return "start|" + p
+        return "|".join([str(len(t)), str(min(sum(x in ("4", "6") for x in t), 3)), str(min(t.count("wd"), 3)),
+                         str(min(t.count("W"), 2)), str(min(t.count("."), 3)), t[-1]])
+    return pd.Series([key(t, p) for t, p in zip(toks, pb)], index=df.index)
 
 
 def _rates(keys_fit, Y_fit, keys_apply, prior, alpha, wts=None):
