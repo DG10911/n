@@ -12,6 +12,7 @@ Public scores are from the organizer's leaderboard. sha256 values are of the upl
 | 5 | 15:22 | out/P6_all4_prior/submission.csv | **0.4533** | 83c4a05af94067f3 | `python src/exp/make_p6.py` (verified byte-identical) |
 | 6 | 18:08 | out/P7_rx/submission.csv | 0.4518 | 57ed0b8f84ae20f8 | `python src/exp/make_blend_prior.py --name P7_rx --members '{"F_form":0.32,"rx_lgb":0.32,"F_form_lr":0.18,"P4_lr":0.18}'` |
 | 7 | 18:28 | out/P7_rxlr/submission.csv | 0.4525 | 828278548c607222 | `python src/exp/make_blend_prior.py --name P7_rxlr --members '{"F_form":0.32,"rx_lgb":0.32,"F_form_lr":0.18,"rx_lr":0.18}'` |
+| 8 | 20:21 | out/P8_rxd/submission.csv | 0.4516 | c4c36a4ca0f78c54 | rxd_lgb = rx_lgb command with `RX_DEDUP=1`; then `make_blend_prior.py --name P8_rxd --members '{"F_form":0.32,"rxd_lgb":0.32,"F_form_lr":0.18,"rx_lr":0.18}'` |
 
 **Best upload (used for the final ranking): #5 `P6_all4_prior`, public 0.4533.** `make_blend_prior.py --fixed-prior` with P6's
 members also rebuilds it byte-identically.
