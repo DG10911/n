@@ -13,7 +13,7 @@ _orig = so_train.base_features
 
 
 def base_plus_form(df, players, venues):
-    return pd.concat([_orig(df, players, venues), form_features(df)], axis=1)
+    return pd.concat([_orig(df, players, venues), form_features(df, players)], axis=1)
 
 
 so_train.base_features = base_plus_form

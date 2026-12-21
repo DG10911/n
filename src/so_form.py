@@ -6,6 +6,8 @@ estimate each player's form in that season. For 2026 the only same-season source
 match, inputs only, no labels). For training seasons the same columns are aggregated leave-one-match-out with M3
 test-sampling weights, so a row never sees anything from its own match.
 """
+import os
+
 import numpy as np
 import pandas as pd
 
@@ -62,6 +64,45 @@ def _season_form(d, w):
         o[f"fm_bowl_t_{name}"] = (B[:, 3 + j] + k_t * p0[j]) / (B[:, 3 + len(TOKS)] + k_t)
     if FACED:
         o = pd.concat([o, _faced_form(d, w)], axis=1)
+    if os.environ.get("FORM_EXTRA") == "1":
+        o = pd.concat([o, _extra_form(d, w, T)], axis=1)
+    return o
+
+
+def _lomo_lookup(key_src, m_src, V, key_app, m_app):
+    """Sums of V over source records grouped by key, minus the applying row's own match."""
+    g = pd.DataFrame(V).groupby([key_src, m_src]).sum()
+    tot = g.groupby(level=0).sum()
+    it = pd.Index(tot.index).get_indexer(key_app)
+    S = np.where(it[:, None] >= 0, tot.to_numpy()[np.maximum(it, 0)], 0.0)
+    io = g.index.get_indexer(pd.MultiIndex.from_arrays([key_app, m_app]))
+    return S - np.where(io[:, None] >= 0, g.to_numpy()[np.maximum(io, 0)], 0.0)
+
+
+def _extra_form(d, w, T):
+    """FORM_EXTRA=1: same-season token mix by batting team, bowling team and venue (this_over tokens), and the
+    batter's faced mix split by the current bowler's type (pace/spin; within-over balls only, same bowler)."""
+    o = pd.DataFrame(index=d.index)
+    m = d["_m"].values
+    V = np.c_[T, T.sum(1)] * w[:, None]
+    p0 = V[:, :-1].sum(0) / V[:, -1].sum()
+    for nm, col in (("bt", "batting_team"), ("bw", "bowling_team"), ("vn", "venue_id")):
+        S = _lomo_lookup(d[col].values, m, V, d[col].values, m)
+        for j, x in enumerate(TOKS):
+            o[f"fm_{nm}_t_{ {'.': 'dot', 'W': 'wkt'}.get(x, x)}"] = (S[:, j] + 200 * p0[j]) / (S[:, -1] + 200)
+    if "_btype" in d.columns:
+        pb = d["prev_ball"].astype(str).where(d["prev_ball"].notna(), "")
+        first = d["this_over"].fillna("").str.strip().eq("")
+        use = (pb.isin(FTOKS) & ~first).to_numpy()
+        fb = np.where(pb.eq("1"), d["non_striker_id"].values, d["batter_id"].values)
+        key = np.where(use, fb.astype(str) + "|" + d["_btype"].astype(str).values, "__none__")
+        F = np.stack([(pb == t).to_numpy(float) for t in FTOKS], 1) * use[:, None]
+        Vf = np.c_[F, F.sum(1)] * w[:, None]
+        q0 = Vf[:, :-1].sum(0) / Vf[:, -1].sum()
+        app = d["batter_id"].astype(str).values + "|" + d["_btype"].astype(str).values
+        S = _lomo_lookup(key, m, Vf, app, m)
+        for j, x in enumerate(FTOKS):
+            o[f"fm_bat_ft_{ {'.': 'dot'}.get(x, x)}"] = (S[:, j] + 15 * q0[j]) / (S[:, -1] + 15)
     return o
 
 
@@ -76,6 +117,8 @@ def _faced_form(d, w):
     each batter's outcome mix on balls they faced, from other matches of the same season (test.csv for 2026)."""
     pb = d["prev_ball"].astype(str).where(d["prev_ball"].notna(), "")
     first = d["this_over"].fillna("").str.strip().eq("")
+    if os.environ.get("FORM_VERSION", "2") == "3":
+        return _faced_walk(d, w, pb, first)
     rot = pb.isin(["1"])
     use = pb.isin(FTOKS)
     striker_faced = rot == first  # within over: not rotated -> striker; first ball of over: rotated -> striker
@@ -83,9 +126,38 @@ def _faced_form(d, w):
     T = np.stack([(pb == t).to_numpy(float) for t in FTOKS], 1) * use.to_numpy(float)[:, None]
     T = np.c_[T, T.sum(1)]
     key = faced_by.where(use, "__none__")
+    return _faced_lookup(d, w, key.values, d["_m"].values, T)
+
+
+def _faced_walk(d, w, pb, first):
+    """FORM_VERSION=3: attribute every ball of this_over (walking back from the current striker with the strike
+    rules, stopping at a wicket) plus prev_ball at the first delivery of an over. Long format: one record per
+    attributed ball, carrying the row's weight and match."""
+    keys, mats, toks, ws = [], [], [], []
+    S, N = d["batter_id"].values, d["non_striker_id"].values
+    mv = d["_m"].values
+    for i, (seq, p, f) in enumerate(zip(d["this_over"].fillna("").str.split(), pb.values, first.values)):
+        if f:
+            if p in FTOKS:
+                keys.append(S[i] if p == "1" else N[i]); mats.append(mv[i]); toks.append(p); ws.append(w[i])
+            continue
+        s, n = S[i], N[i]
+        for t in reversed(seq):
+            if t == "W" or t not in FTOKS:
+                break
+            if t == "1":
+                s, n = n, s  # before this ball the ends were swapped
+            keys.append(s); mats.append(mv[i]); toks.append(t); ws.append(w[i])
+    toks = np.array(toks)
+    T = np.stack([(toks == t).astype(float) for t in FTOKS], 1)
+    T = np.c_[T, T.sum(1)]
+    return _faced_lookup(d, np.array(ws), np.array(keys, dtype=object), np.array(mats, dtype=object), T)
+
+
+def _faced_lookup(d, w, key, match, T):
     # LOMO sums per facing player, then looked up for this row's striker and non-striker
     V = T * w[:, None]
-    g = pd.DataFrame(V).groupby([key.values, d["_m"].values]).sum()
+    g = pd.DataFrame(V).groupby([key, match]).sum()
     tot = g.groupby(level=0).sum()
     p0 = V[:, :-1].sum(0) / V[:, -1].sum()
     o = pd.DataFrame(index=d.index)
@@ -104,9 +176,13 @@ def _faced_form(d, w):
     return o
 
 
-def form_features(df):
+def form_features(df, players=None):
     """df = train.csv (has match_id) or test.csv (one row per match). Returns fm_* columns aligned to df.index."""
     d = df.copy()
+    if players is not None:
+        from so_features import _pace_spin
+        st = d["bowler_id"].map(players.set_index("player_id")["bowl_style"])
+        d["_btype"] = _pace_spin(st)
     if "match_id" in d.columns:
         d["_m"] = d["match_id"]
         parts = []
