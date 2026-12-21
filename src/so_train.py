@@ -64,10 +64,12 @@ def params_for(model, seed, lr):
                     random_seed=seed, thread_count=-1, verbose=0, allow_writing_files=False, used_ram_limit="4gb")
     if model == "lr":
         return dict(C=0.3, max_iter=400)
+    if model == "mlp":
+        return dict(hidden=(256, 64), alpha=3e-3, lr=1e-3, batch=1024, max_iter=60, seed=seed)
     raise ValueError(model)
 
 
-def lr_pipeline(X, C, max_iter):
+def lr_pipeline(X, C, max_iter, head=None):
     """Regularised multinomial logistic regression: log-transformed rates/probabilities, standardised numerics,
     one-hot categoricals (rare levels pooled)."""
     from sklearn.compose import ColumnTransformer
@@ -84,7 +86,7 @@ def lr_pipeline(X, C, max_iter):
         ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), nums),
         ("cat", make_pipeline(SimpleImputer(strategy="constant", fill_value="NA"),
                               OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=100)), cats)])
-    return make_pipeline(ct, LogisticRegression(C=C, max_iter=max_iter, tol=1e-4))
+    return make_pipeline(ct, head if head is not None else LogisticRegression(C=C, max_iter=max_iter, tol=1e-4))
 
 
 def fit_predict(model, params, Xtr, ytr, Xva=None, yva=None, n_iter=None, w=None, wva=None):
@@ -115,6 +117,16 @@ def fit_predict(model, params, Xtr, ytr, Xva=None, yva=None, n_iter=None, w=None
         m = lr_pipeline(Xtr, params["C"], params["max_iter"])
         m.fit(conv(Xtr), ytr, logisticregression__sample_weight=w)
         return (lambda X: m.predict_proba(conv(X))), 1, m
+    if model == "mlp":
+        # Small MLP on the same preprocessing as the LR; early stopping on an internal 10% split (seeded).
+        from sklearn.neural_network import MLPClassifier
+        conv = lambda X: X.astype({c: str for c in X.columns if str(X[c].dtype) == "category"})
+        head = MLPClassifier(hidden_layer_sizes=params["hidden"], alpha=params["alpha"], batch_size=params["batch"],
+                             learning_rate_init=params["lr"], max_iter=params["max_iter"], early_stopping=True,
+                             validation_fraction=0.1, n_iter_no_change=5, random_state=params["seed"])
+        m = lr_pipeline(Xtr, None, None, head=head)
+        m.fit(conv(Xtr), ytr, mlpclassifier__sample_weight=w)
+        return (lambda X: m.predict_proba(conv(X))), m[-1].n_iter_, m
     raise ValueError(model)
 
 
@@ -252,7 +264,7 @@ def residual_history(Xb_fit, df_fit, y_fit, Xb_apply, df_apply, folds, alpha=50,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/real")
-    ap.add_argument("--model", default="lgb", choices=["lgb", "cat", "lr"])
+    ap.add_argument("--model", default="lgb", choices=["lgb", "cat", "lr", "mlp"])
     ap.add_argument("--name")
     ap.add_argument("--lr", type=float, default=0.03)
     ap.add_argument("--seeds", type=int, default=1)
