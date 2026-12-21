@@ -10,6 +10,7 @@ Training/validation seasons (have match_id): 5-fold cross-fitting by match, rows
 so a row's value cannot depend on its own match. Test (2026, one pre-ball row per match): all other rows.
 Weights: 1 per attributed ball occurrence. Smoothing: sum / (n + ALPHA).
 """
+import os
 import zlib
 
 import numpy as np
@@ -19,16 +20,23 @@ CLASSES = ["dot", "double", "extra", "four", "single", "six", "wicket"]
 TOK2C = {".": 0, "2": 1, "3": 1, "wd": 2, "4": 3, "1": 4, "6": 5, "W": 6}
 ALPHA = 30.0
 K_FOLDS = 5
+# RX_DEDUP=1 (opt-in, off by default): on seasons with every death ball as a row (train/valid), take only the LAST
+# token of each row's this_over, so every earlier ball is counted exactly once (as it is in test, one row per match).
+# Default (off) counts a ball once per later row of the same over (~2.5x duplication relative to test).
+DEDUP = os.environ.get("RX_DEDUP", "0") == "1"
 
 
-def _records(df, S):
-    """Long records (key_type, player, row, class, expected 7-vector) for attributed earlier balls."""
+def _records(df, S, dedup=False):
+    """Long records (key_type, player, row, class, expected 7-vector) for attributed earlier balls.
+    dedup: use only the last token of each this_over (each ball once when every delivery is a row)."""
     bat_rows, bat_keys, bat_cls = [], [], []
     bowl_rows, bowl_cls = [], []
     seqs = df["this_over"].fillna("").str.split().values
     pbs = df["prev_ball"].astype(str).values
     S_b, N_b = df["batter_id"].values, df["non_striker_id"].values
     for i, (seq, pb) in enumerate(zip(seqs, pbs)):
+        if dedup:
+            seq = seq[-1:]
         for t in seq:  # bowler: every earlier ball of this over
             c = TOK2C.get(t)
             if c is not None:
@@ -74,7 +82,7 @@ def resid_form(df, S1):
     S1 = np.asarray(S1, float)
     has_m = "match_id" in df.columns
     grp_row = _fold(df["match_id"]) if has_m else df["id"].astype(str).values
-    br, bk, bc, wr, wc = _records(df, S1)
+    br, bk, bc, wr, wc = _records(df, S1, dedup=DEDUP and has_m)
     out = {}
     # batter (faced balls, wicket excluded -> renormalise expectation over non-wicket classes)
     Eb = S1[br].copy(); Eb[:, 6] = 0; Eb /= Eb.sum(1, keepdims=True)
