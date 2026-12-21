@@ -87,6 +87,25 @@ Each run writes `out/NAME/run.json` with its exact settings and git commit. Data
 # blend2  = blend1's runs + the same three with team history (and 3 seeds for lgb_r15t): scripts/so_overnight.sh
 ```
 
+### Best upload: #5 `P6_all4_prior` (public 0.4533)
+
+Four member runs (each ~25–35 min on 8 cores / 8 GB; run them one at a time), then a deterministic blend.
+Same-season 2026 form comes only from columns of the organizer's `test.csv` (no outside data).
+
+```bash
+P='{"num_leaves":15}'
+.venv/bin/python src/exp/train_form.py --name F_form --resid-hist --hist-add team team_btype --params "$P" --nested-resid --stage1-deterministic --seeds 3
+.venv/bin/python src/exp/train_form.py --name F_form_lr --model lr --resid-hist --hist-add team team_btype --nested-resid --stage1-deterministic
+FORM_WEIGHT=all .venv/bin/python src/exp/train_form_xf.py --name P4_lgb --resid-hist --hist-add team team_btype --params "$P" --nested-resid --stage1-deterministic --seeds 3
+FORM_WEIGHT=all .venv/bin/python src/exp/train_form_xf.py --name P4_lr --model lr --resid-hist --hist-add team team_btype --nested-resid --stage1-deterministic
+.venv/bin/python src/exp/make_p6.py          # -> out/P6_all4_prior/submission.csv (sha256 83c4a05af94067f3…)
+```
+
+`make_p6.py` takes a geometric blend (F_form .32, P4_lgb .32, F_form_lr .18, P4_lr .18). It tunes macro-F1 class weights on
+2025 (M3 test-like weights), scales test probabilities by the 2026 class-mix prior (extra ×0.876, six ×0.964) and renormalises.
+Rebuilt from the saved member outputs, it reproduced the uploaded file byte for byte. Environment: Python 3.12.4, `requirements-lock.txt`
+(lightgbm 4.7.0, scikit-learn 1.10.0, numpy 2.5.5, pandas 3.1.2). Upload log with hashes: `docs/SUBMISSIONS.md`.
+
 ## The day, hour by hour
 
 The PDF says 5 uploads a day, the organizer email says 10. Plan for 5. The leaderboard refreshes every
